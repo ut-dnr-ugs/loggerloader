@@ -288,7 +288,7 @@ class NewTransImp(object):
                         f[level] = pd.to_numeric(f[level]) * 3.28084
                         print("Units in psi, converting {:} to ft...".format(nm))
                     elif level_units == "???":
-                        f[level] = pd.to_numeric(f[level])
+                        f[level] = pd.to_numeric(f[level])* 3.28084
                         print("Units in ???, {:} is messed up...".format(nm))
                     else:
                         f[level] = pd.to_numeric(f[level])
@@ -464,7 +464,7 @@ class NewTransImp(object):
                     ch1Unit, os.path.basename(self.infile)
                 )
             )
-            f[str(ch1ID).title()] = pd.to_numeric(f["ch1"])
+            f[str(ch1ID).title()] = pd.to_numeric(f["ch1"]) * 3.28084
         else:
             f[str(ch1ID).title()] = pd.to_numeric(f["ch1"])
             print(
