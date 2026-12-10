@@ -233,7 +233,15 @@ class NewTransImp(object):
                     print(f"CH. 2 units in F, converting to deg C...")
             elif 'Specific Cond' in col or "specific cond" in col:
                 df[col] = pd.to_numeric(df[col])
-                df = df.rename(columns={col: "specific_conductivity"})
+                if 'mS/cm' in col or "ms/cm" in col:
+                    df['specific_conductivity'] = df[col]*1000
+                    print('Converting conductivity from mS/cm to µS/cm')
+                elif 'uS/cm' in col or 'µS/cm' in col or 'µs/cm' in col or 'us/cm' in col:
+                    df['specific_conductivity'] = df[col]
+                    print('Specific conductivity column already in µS/cm')
+                else:
+                    df['specific_conductivity'] = df[col]
+                    print(f'Specific conductivity column {col} in unknown units; treating as µS/cm')
             elif "Depth" in col or "Cond" in col or "Total" in col or "Salin" in col or "Dens" in col:
                 df[col] = pd.to_numeric(df[col])
         df['filename'] = self.infile.stem
