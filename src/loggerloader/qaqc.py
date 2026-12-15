@@ -1,4 +1,4 @@
-from typing import Optional, Tuple, Iterable, Union, Dict, Sequence
+from typing import Optional, Tuple, Iterable, Union, Dict, Sequence, Literal
 import numpy as np
 import re
 import pandas as pd
@@ -44,7 +44,7 @@ DEFAULT_RANGE_BOUNDS: Dict[str, Dict[str, Tuple[Optional[float], Optional[float]
         "reject": (25.0, 38.0),
         "warn": (27.0, 36.0),
     },
-    "specific_conductance": {
+    "specific_conductivity": {
         "reject": (0.0, 100000.0),
         "warn": (20.0, 10000.0),
     },
@@ -754,6 +754,7 @@ def _estimate_baro_slope(
         return np.nan
 
     return float(np.dot(x, y) / denom)
+
 #### QAQC Functions
 
 def check_baro_alignment(
@@ -2671,6 +2672,125 @@ def flag_manual_removal(
         value_col=value_col,
     )
 
+def flag_recovery_tails(
+    df: pd.DataFrame,
+    visit_times: Union[pd.DatetimeIndex, pd.Series, Iterable[Union[str, pd.Timestamp]]],
+    value_col: str = "Cond",
+    pre_visit_window: str = "1h",
+    post_visit_rejected_window: str = "2h",
+    max_recovery_hours: float = 24.0,
+    rate_threshold: float = 2.0,
+    stable_window: str = "2h",
+    baseline_window: str = "6h",
+    max_baseline_dev_pct: Optional[float] = 5.0,
+) -> pd.DataFrame:
+    """
+    Flag post-visit stabilization tails as 'Accepted with Flags' after spike rejection.
+
+    Assumes `init_qc_columns(df, value_col)` has already been run upfront so
+    `{var_name}_raw`, `{var_name}_result_status`, and `{var_name}_result_comment`
+    exist on `df`.
+    """
+    if not isinstance(df.index, pd.DatetimeIndex):
+        raise TypeError("Input `df` must have a pd.DatetimeIndex.")
+    if value_col not in df.columns:
+        raise KeyError(f"Column '{value_col}' not found in DataFrame.")
+
+    data = df.copy().sort_index()
+    var_name = value_col.strip().lower()
+    raw_col = f"{var_name}_raw"
+    status_col = f"{var_name}_result_status"
+
+    if status_col not in data.columns:
+        raise KeyError(
+            f"Column '{status_col}' not found. Run `init_qc_columns(df, '{value_col}')` first."
+        )
+
+    # Read from {var_name}_raw if initialized upfront, otherwise fall back to value_col
+    # without creating/overwriting {var_name}_raw
+    source_series = (
+        pd.to_numeric(data[raw_col], errors="coerce")
+        if raw_col in data.columns
+        else pd.to_numeric(data[value_col], errors="coerce")
+    )
+
+    dt_hours = data.index.to_series().diff().dt.total_seconds() / 3600.0
+    rate_per_hr = source_series.diff().abs() / dt_hours.replace(0, np.nan)
+
+    pre_td = pd.to_timedelta(pre_visit_window)
+    post_rej_td = pd.to_timedelta(post_visit_rejected_window)
+    stable_td = pd.to_timedelta(stable_window)
+    baseline_td = pd.to_timedelta(baseline_window)
+    max_rec_td = pd.Timedelta(hours=max_recovery_hours)
+
+    visits = pd.DatetimeIndex(pd.to_datetime(list(visit_times))).dropna().sort_values()
+    if data.index.tz is not None:
+        visits = (
+            visits.tz_localize(data.index.tz)
+            if visits.tz is None
+            else visits.tz_convert(data.index.tz)
+        )
+
+    recovery_mask = pd.Series(False, index=data.index)
+
+    for visit_ts in visits:
+        visit_rej_slice = data.loc[visit_ts - pre_td : visit_ts + post_rej_td]
+        rejected_in_visit = visit_rej_slice.index[
+            visit_rej_slice[status_col] == "Rejected"
+        ]
+
+        if len(rejected_in_visit) > 0:
+            after_rej = data.index[data.index > rejected_in_visit.max()]
+            if len(after_rej) == 0:
+                continue
+            rec_start = after_rej[0]
+        else:
+            rec_start = visit_ts
+
+        rec_end_limit = rec_start + max_rec_td
+        rec_slice = rate_per_hr.loc[rec_start:rec_end_limit].dropna()
+        if rec_slice.empty:
+            continue
+
+        rolling_max_rate = rec_slice.rolling(stable_td, min_periods=1).max()
+        settled_candidates = rolling_max_rate[rolling_max_rate <= rate_threshold]
+
+        if settled_candidates.empty:
+            settled_ts = rec_end_limit
+            logger.warning(
+                "Post-visit '%s' after %s did not flatten within %.1f h (rate_threshold=%.2f/hr).",
+                value_col,
+                visit_ts,
+                max_recovery_hours,
+                rate_threshold,
+            )
+        else:
+            first_flat_end = settled_candidates.index[0]
+            settled_ts = max(rec_start, first_flat_end - stable_td)
+
+            if max_baseline_dev_pct is not None:
+                base_vals = source_series.loc[settled_ts : settled_ts + baseline_td].dropna()
+                if not base_vals.empty:
+                    baseline_med = float(base_vals.median())
+                    if baseline_med > 0:
+                        tail_vals = source_series.loc[rec_start:rec_end_limit]
+                        pct_dev = ((tail_vals - baseline_med).abs() / baseline_med) * 100.0
+                        out_of_band = pct_dev[pct_dev > max_baseline_dev_pct]
+                        if not out_of_band.empty:
+                            settled_ts = max(settled_ts, out_of_band.index.max())
+
+        tail_idx = data.loc[rec_start:settled_ts].index
+        valid_tail_idx = tail_idx[data.loc[tail_idx, status_col] != "Rejected"]
+        recovery_mask.loc[valid_tail_idx] = True
+
+    return _apply_qc_flag(
+        data,
+        mask=recovery_mask,
+        var_name=var_name,
+        status="Accepted with Flags",
+        comment="post-visit conductivity stabilization tail",
+        value_col=value_col,
+    )
 #################################################################
 ###   OLD FUNCTIONS
 
