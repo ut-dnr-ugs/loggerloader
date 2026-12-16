@@ -2,6 +2,7 @@ import pandas as pd
 import numpy as np
 import shutil
 from pathlib import Path
+import re
 
 import datetime
 import os
@@ -245,6 +246,9 @@ class NewTransImp(object):
             elif "Depth" in col or "Cond" in col or "Total" in col or "Salin" in col or "Dens" in col:
                 df[col] = pd.to_numeric(df[col])
         df['filename'] = self.infile.stem
+        match = re.search(r"^\s*Device Model\s*=\s*(.+?)\s*$", soup.get_text(), flags=re.MULTILINE)
+        device_model = match.group(1).strip() if match else ""
+        df["instrument"] = device_model if device_model else pd.NA
 
         return df
 
@@ -602,7 +606,18 @@ class NewTransImp(object):
                         print(f"CH. 2 units in {chunit}, converting to deg C...")
             elif col in ["ms", "Date", "Time", "index"]:
                 f = f.drop(col, axis=1)
+                
         f["filename"] = self.infile.name.split(".")[0]
+
+        inst_type = root.findtext("./Instrument_info/Instrument_type")
+        model_num = root.findtext("./Instrument_info/Model_number")
+        parts = [
+            p.strip()
+            for p in (inst_type, model_num)
+            if p is not None and p.strip()
+        ]
+        f["instrument"] = " ".join(parts) if parts else pd.NA
+
         return f
 
 def compilation(inputfile, trm=True, wildcard="*"):
