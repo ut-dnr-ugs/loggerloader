@@ -579,6 +579,7 @@ class NewTransImp(object):
             "m": 3.28084,
             "meters": 3.28084,
             "psi": 2.306726,
+            "???": 3.28084
         }
         for col in f:
             if col in ch.keys():
@@ -594,7 +595,10 @@ class NewTransImp(object):
                 f[chname] = pd.to_numeric(f[chname])
                 if chname == "Level":
                     f[chname] = f[chname] * levelconv.get(chunit.lower(), 1)
-                    print(f"CH. 1 units in {chunit}, converting to ft...")
+                    if chunit == "???":
+                        print(f"CH. 1 units in {chunit}, treating as meters and converting to ft...")
+                    else:
+                        print(f"CH. 1 units in {chunit}, converting to ft...")
                 elif chname == "Temperature" or chname == "Temp":
                     if (
                         chunit[-1] == "F"
