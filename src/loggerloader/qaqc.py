@@ -1041,183 +1041,6 @@ def check_baro_alignment(
     logger.info("Barometric alignment check passed (%s grid, no clock offsets detected).", freq)
     return data
 
-def check_level_units(
-    df: pd.DataFrame,
-    value_col: str = "Level",
-    baro_df: Optional[pd.DataFrame] = None,
-    baro_col: str = "measuredlevel",
-    is_vented: bool = False,
-    window: str = "24h",
-    min_duration: str = "6h",
-    max_gap: str = "2h",
-    auto_convert: bool = False,
-) -> pd.DataFrame:
-    """Identify intervals (or full records) where transducer levels were left in meters instead of feet.
-
-    Handles both modern absolute transducers/barologgers (~28-34 ft baro) and older
-    Solinst zero-point-offset loggers (~31.17 ft offset subtracted), verifying
-    candidate segments via first-difference barometric response slope (`d_level / d_baro`).
-    """
-    if not isinstance(df.index, pd.DatetimeIndex):
-        raise TypeError("Input `df` must have a pd.DatetimeIndex.")
-    if value_col not in df.columns:
-        raise KeyError(f"Column '{value_col}' not found in DataFrame.")
-
-    data = init_qc_columns(df, value_col)
-    var_name = value_col.strip().lower()
-    series = data[value_col]
-
-    if series.dropna().empty:
-        return data
-
-    roll_med = series.rolling(window, min_periods=1, center=True).median()
-    raw_suspect = pd.Series(False, index=data.index)
-    point_is_meter_scale = pd.Series(True, index=data.index)
-    baro_aligned = None
-    has_baro = False
-
-    if not is_vented:
-        if baro_df is not None:
-            if not isinstance(baro_df.index, pd.DatetimeIndex):
-                raise TypeError("Input `baro_df` must have a pd.DatetimeIndex.")
-            if baro_col not in baro_df.columns:
-                raise KeyError(f"Column '{baro_col}' not found in barometric DataFrame.")
-
-            baro_series = (
-                pd.to_numeric(baro_df[baro_col], errors="coerce").dropna().sort_index()
-            )
-            baro_series = baro_series[~baro_series.index.duplicated(keep="first")]
-
-            if not baro_series.empty:
-                baro_med = float(baro_series.median())
-
-                # Older Solinst zero-offset Barologgers in feet sit near 0 (-6 to +6 ft)
-                if -6.0 <= baro_med <= 6.0:
-                    logger.info(
-                        "Detected likely zero-offset Barologger in '%s' (median=%.2f ft); "
-                        "adding %.2f ft reference offset for unit ratio comparison.",
-                        baro_col,
-                        baro_med,
-                        SOLINST_ZERO_OFFSET_FT,
-                    )
-                    baro_series = baro_series + SOLINST_ZERO_OFFSET_FT
-                elif baro_med <= 15.0:
-                    logger.warning(
-                        "Skipping unvented unit check for '%s': `baro_df['%s']` median is %.2f "
-                        "(expected ~25-35 ft absolute or -6 to +6 ft zero-offset).",
-                        value_col,
-                        baro_col,
-                        baro_med,
-                    )
-                    return data
-
-                has_baro = True
-                target_idx = data.index.unique()
-                baro_aligned = (
-                    baro_series.reindex(baro_series.index.union(target_idx))
-                    .interpolate(method="time", limit_area="inside")
-                    .reindex(target_idx)
-                    .reindex(data.index)
-                )
-
-                valid_pair = (
-                    roll_med.notna() & baro_aligned.notna() & (baro_aligned > 15.0)
-                )
-                ratio = roll_med / baro_aligned
-                raw_suspect = valid_pair & (ratio < 0.75)
-
-                point_ratio = series / baro_aligned
-                point_is_meter_scale = point_ratio.isna() | (point_ratio < 0.78)
-
-        if not has_baro:
-            logger.warning(
-                "Skipping unvented unit check for '%s': `baro_df` is required to distinguish "
-                "meter readings from older Solinst zero-point offsets without file headers.",
-                value_col,
-            )
-            return data
-    else:
-        upper_ref = float(roll_med.quantile(0.75))
-        if upper_ref > 5.0:
-            scale = roll_med / upper_ref
-            raw_suspect = roll_med.notna() & scale.between(0.24, 0.36)
-            point_scale = series / upper_ref
-            point_is_meter_scale = point_scale.isna() | point_scale.between(0.20, 0.42)
-
-    candidate_mask = raw_suspect & point_is_meter_scale & series.notna()
-    if not candidate_mask.any():
-        return data
-
-    max_gap_td = pd.to_timedelta(max_gap)
-    min_dur_td = pd.to_timedelta(min_duration)
-
-    true_idx = data.index[candidate_mask]
-    gap_breaks = true_idx.to_series().diff() > max_gap_td
-    run_ids = gap_breaks.cumsum()
-
-    verified_mask = pd.Series(False, index=data.index)
-    segments_found = 0
-
-    for _, grp_ts in true_idx.to_series().groupby(run_ids):
-        seg_start = grp_ts.min()
-        seg_end = grp_ts.max()
-        if (seg_end - seg_start) >= min_dur_td:
-            seg_slice = (
-                (data.index >= seg_start)
-                & (data.index <= seg_end)
-                & series.notna()
-                & point_is_meter_scale
-            )
-
-            # Veto segments whose barometric response slope is ~1.0 (confirming feet).
-            # Note: adding a constant offset to baro_series leaves diff(6) unchanged,
-            # so _estimate_baro_slope works identically for zero-offset barologgers.
-            if not is_vented and has_baro and baro_aligned is not None:
-                seg_slope = _estimate_baro_slope(
-                    series.loc[seg_slice], baro_aligned.loc[seg_slice]
-                )
-                if pd.notna(seg_slope) and (0.75 <= seg_slope <= 1.25):
-                    continue
-
-            verified_mask |= seg_slice
-            segments_found += 1
-
-    if not verified_mask.any():
-        return data
-
-    if auto_convert:
-        data.loc[verified_mask, value_col] = series.loc[verified_mask] * METERS_TO_FEET
-        logger.warning(
-            "Converted %d segment(s) (%d rows) of '%s' from suspected meters to feet (* %.5f).",
-            segments_found,
-            int(verified_mask.sum()),
-            value_col,
-            METERS_TO_FEET,
-        )
-        return _apply_qc_flag(
-            data,
-            mask=verified_mask,
-            var_name=var_name,
-            status="Accepted with Flags",
-            comment="converted suspected meters to feet",
-            value_col=value_col,
-        )
-
-    logger.warning(
-        "Detected %d segment(s) (%d rows) of '%s' with suspected units in meters instead of feet; flagging as 'Rejected'.",
-        segments_found,
-        int(verified_mask.sum()),
-        value_col,
-    )
-    return _apply_qc_flag(
-        data,
-        mask=verified_mask,
-        var_name=var_name,
-        status="Rejected",
-        comment="suspected units in meters instead of feet",
-        value_col=value_col,
-    )
-
 def detect_transducer_spikes(
     df: pd.DataFrame,
     value_col: str,
@@ -1226,15 +1049,15 @@ def detect_transducer_spikes(
     manual_measurements: Optional[
         Union[pd.Index, pd.Series, Iterable[Union[str, pd.Timestamp]]]
     ] = None,
-    manual_window: str = "2h",
+    manual_window: str = "4h",
 ) -> pd.DataFrame:
     """Detect and flag anomalous spikes in continuous transducer data.
 
     Calculates local baseline variation using a centered rolling median.
     Points deviating from the median by more than ``threshold`` are flagged in
-    ``{var_name}_result_status`` as ``'Rejected'`` without modifying or dropping
-    the original measurement values. Cross-references spike timestamps against
-    manual measurements to populate ``{var_name}_result_comment``.
+    ``{var_name}_result_status`` as ``'Rejected'`` and are dropped. Cross-references 
+    spike timestamps against manual measurements to populate 
+    ``{var_name}_result_comment``.
 
     Args:
         df: Input time-series DataFrame indexed by a ``pd.DatetimeIndex``.
@@ -1657,12 +1480,11 @@ def fix_transducer_offsets(
     df: pd.DataFrame,
     value_col: str,
     manual_dates: Optional[Union[pd.DatetimeIndex, pd.Series, Iterable]] = None,
-    jumptol: float = 0.2,
+    jumptol: float = 0.5,
     window: int = 5,
     min_duration: str = "30D",
     manual_days_only: Optional[bool] = None,
     apply_after: bool = True,
-    inplace_col: bool = True,
     max_gap: str = "6h",
 ) -> pd.DataFrame:
     """Detect and remove long-term step/datum offsets in continuous transducer data.
@@ -1670,7 +1492,8 @@ def fix_transducer_offsets(
     Identifies persistent step shifts exceeding ``jumptol`` where BOTH the
     pre-jump regime (``[ts - min_duration, ts)``) and post-jump regime
     (``[ts, ts + min_duration]``) remain separated by more than ``jumptol``.
-    Delegates each verified shift to ``correct_step_offset``.
+    Delegates each verified shift to ``correct_step_offset`` and writes
+    corrected values to ``value_col`` (preserving ``{var_name}_raw``).
 
     Args:
         df: Input time-series DataFrame indexed by a ``pd.DatetimeIndex``.
@@ -1679,7 +1502,7 @@ def fix_transducer_offsets(
             Used to identify whether a detected offset occurred on a field-visit
             day. Defaults to ``None``.
         jumptol: Minimum persistent step change threshold (in ``value_col``
-            units) required to flag/correct an offset. Defaults to ``0.2``.
+            units) required to flag/correct an offset. Defaults to ``0.5``.
         window: Number of non-null readings immediately before and after a step
             used to compute the exact step magnitude. Defaults to ``5``.
         min_duration: Minimum elapsed time that both the pre-jump baseline and
@@ -1687,24 +1510,22 @@ def fix_transducer_offsets(
             Defaults to ``'30D'``.
         manual_days_only: If ``True``, only corrects offsets occurring on a
             calendar day in ``manual_dates`` (leaving non-visit offsets flagged
-            as ``'Accepted with Flags'`` / ``'uncorrected offset'``). Defaults to
-            ``True`` when ``manual_dates`` is provided, and ``False`` when
-            ``manual_dates`` is ``None``.
-        apply_after: If ``True``, shifts readings at and after the offset
-            timestamp (``>= offset_ts``) to match the earlier datum. If
-            ``False``, shifts readings before the offset timestamp
-            (``< offset_ts``) to match the newer datum. Defaults to ``True``.
-        inplace_col: If ``True``, overwrites ``value_col`` in the returned copy
-            with the offset-corrected series. If ``False``, leaves ``value_col``
-            intact and writes corrected values to
-            ``{var_name}_offset_corrected``. Defaults to ``True``.
+            across the full shifted range as ``'Accepted with Flags'`` /
+            ``'uncorrected offset'``). Defaults to ``True`` when
+            ``manual_dates`` is provided, and ``False`` when ``manual_dates``
+            is ``None``.
+        apply_after: If ``True``, shifts/flags readings at and after the offset
+            timestamp (``>= offset_ts``). If ``False``, shifts/flags readings
+            before the offset timestamp (``< offset_ts``). Defaults to ``True``.
         max_gap: Maximum elapsed time allowed between consecutive points when
-            evaluating step jumps; jumps across larger gaps are ignored unless
-            they occur on a manual visit day. Defaults to ``'6h'``.
+            evaluating step jumps; jumps across larger gaps are always ignored
+            (not flagged or corrected), regardless of manual visits. Defaults
+            to ``'6h'``.
 
     Returns:
-        Sorted copy of ``df`` with offset-corrected values and populated
-        ``{var_name}_result_status`` and ``{var_name}_result_comment`` columns.
+        Sorted copy of ``df`` with offset-corrected values in ``value_col`` and
+        populated ``{var_name}_result_status`` and ``{var_name}_result_comment``
+        columns.
     """
     if not isinstance(df.index, pd.DatetimeIndex):
         raise TypeError("Input `df` must have a pd.DatetimeIndex.")
@@ -1723,9 +1544,7 @@ def fix_transducer_offsets(
     data = df.copy().sort_index()
     var_name = value_col.strip().lower()
     series = pd.to_numeric(data[value_col], errors="coerce").astype(float)
-
-    target_col = value_col if inplace_col else f"{var_name}_offset_corrected"
-    data[target_col] = series.copy()
+    data[value_col] = series.copy()
 
     uncorrected_offset_mask = pd.Series(False, index=data.index)
 
@@ -1743,6 +1562,8 @@ def fix_transducer_offsets(
     manual_day_set = set()
     if manual_dates is not None:
         parsed_manual = pd.to_datetime(pd.Index(manual_dates)).dropna()
+        if parsed_manual.tz is not None:
+            parsed_manual = parsed_manual.tz_localize(None)
         manual_day_set = set(parsed_manual.normalize())
 
     max_gap_td = pd.to_timedelta(max_gap)
@@ -1751,7 +1572,6 @@ def fix_transducer_offsets(
     valid_series = series.loc[valid_mask]
     vals = valid_series.to_numpy(dtype=float)
     times = valid_series.index
-    orig_positions = np.flatnonzero(valid_mask.to_numpy())
 
     # 1. Identify candidate step jumps on the unmutated series
     diffs = np.abs(np.diff(vals))
@@ -1769,14 +1589,18 @@ def fix_transducer_offsets(
 
     for idx in candidates:
         ts = times[idx]
+
+        if time_diffs[idx - 1] > max_gap_td:
+            continue
+
+        ts_day = pd.Timestamp(ts)
+        if ts_day.tz is not None:
+            ts_day = ts_day.tz_localize(None)
         is_manual_day = (
-            (pd.Timestamp(ts).normalize() in manual_day_set)
+            (ts_day.normalize() in manual_day_set)
             if manual_dates is not None
             else False
         )
-
-        if (time_diffs[idx - 1] > max_gap_td) and not is_manual_day:
-            continue
 
         pre_dur_start_ts = ts - min_dur_td
         post_dur_end_ts = ts + min_dur_td
@@ -1833,14 +1657,15 @@ def fix_transducer_offsets(
             )
             continue
 
-        orig_pos = orig_positions[idx]
-
         if manual_days_only and not is_manual_day:
-            uncorrected_offset_mask.iloc[orig_pos] = True
+            range_mask = (
+                (data.index >= ts) if apply_after else (data.index < ts)
+            ) & data[value_col].notna()
+            uncorrected_offset_mask |= range_mask
             skipped_unexplained += 1
             logger.warning(
                 "Detected persistent offset of %+.4f at %s in '%s' on non-manual day; "
-                "left uncorrected (manual_days_only=True).",
+                "flagged full shifted range and left uncorrected (manual_days_only=True).",
                 local_step,
                 ts,
                 value_col,
@@ -1849,7 +1674,7 @@ def fix_transducer_offsets(
 
         verified_offsets.append((ts, local_step, is_manual_day))
 
-    # 3. Delegate verified offsets to `correct_step_offset`
+    # 3. Delegate verified offsets (and their flagging) to `correct_step_offset`
     manual_episodes = 0
     for ts, step, is_manual_day in verified_offsets:
         ep_status = "Accepted" if is_manual_day else "Accepted with Flags"
@@ -1859,27 +1684,14 @@ def fix_transducer_offsets(
 
         data = correct_step_offset(
             data,
-            value_col=target_col,
+            value_col=value_col,
             offset_date=ts,
             offset=step,
             window=window,
             apply_after=apply_after,
-            inplace_col=True,
             status=ep_status,
             comment=ep_comment,
         )
-
-        # Ensure flag columns map to `var_name` when `inplace_col=False`
-        if not inplace_col:
-            ep_mask = data.index == ts
-            data = _apply_qc_flag(
-                data,
-                mask=ep_mask,
-                var_name=var_name,
-                status=ep_status,
-                comment=ep_comment,
-                value_col=value_col,
-            )
 
     corrected_episodes = len(verified_offsets)
     if corrected_episodes == 0 and skipped_unexplained == 0:
@@ -2482,7 +2294,6 @@ def correct_step_offset(
     offset: Optional[float] = None,
     window: int = 5,
     apply_after: bool = True,
-    inplace_col: bool = True,
     status: str = "Accepted with Flags",
     comment: str = "manual offset correction",
 ) -> pd.DataFrame:
@@ -2513,10 +2324,6 @@ def correct_step_offset(
             (``>= snapped_ts``) to match the earlier datum. If ``False``, shifts
             readings before the step (``< snapped_ts``) to match the newer
             datum. Defaults to ``True``.
-        inplace_col: If ``True``, overwrites ``value_col`` in the returned copy
-            with the corrected series. If ``False``, leaves ``value_col`` intact
-            and writes corrected values to ``{var_name}_offset_corrected``.
-            Defaults to ``True``.
         status: QA/QC status recorded on the transition point. Defaults to
             ``'Accepted with Flags'``.
         comment: QA/QC comment recorded on the transition point. Defaults to
@@ -2545,7 +2352,7 @@ def correct_step_offset(
     var_name = value_col.strip().lower()
     series = pd.to_numeric(data[value_col], errors="coerce").astype(float)
 
-    target_col = value_col if inplace_col else f"{var_name}_offset_corrected"
+    target_col = f"{var_name}_offset_corrected"
     data[target_col] = series.copy()
 
     post_valid = series.loc[data.index >= target_ts].dropna()
@@ -2575,7 +2382,7 @@ def correct_step_offset(
         affected_mask = data.index < snapped_ts
         data.loc[affected_mask, target_col] += step
 
-    flag_mask = data.index == snapped_ts
+    flag_mask = affected_mask & data[value_col].notna()
 
     logger.info(
         "Applied step offset correction of %+.4f at %s in '%s' (applied %+.4f %s).",
