@@ -110,9 +110,9 @@ def init_qc_columns(
 def summarize_qc_flags(
     df: pd.DataFrame,
     value_col: str,
-    max_gap: str = "2h",
+    max_gap: str = "1d",
 ) -> Tuple[pd.DataFrame, pd.DataFrame]:
-    """Group all QA/QC flags and adjustments into numbered `flag_id` episodes for review.
+    """Group all QA/QC flags and adjustments into numbered `segment_id` episodes for review.
 
     Includes both `'Rejected'` rows and non-rejecting adjustments/warnings (any row
     with a non-empty `{var_name}_result_status` or `{var_name}_result_comment`).
@@ -124,12 +124,12 @@ def summarize_qc_flags(
         df: DataFrame with a ``pd.DatetimeIndex`` and QA/QC flag columns.
         value_col: Sensor measurement column name.
         max_gap: Maximum time gap before splitting two adjacent flagged rows into
-            separate ``flag_id`` episodes. Defaults to ``'2h'``.
+            separate ``segment_id`` episodes. Defaults to ``'1d'``.
 
     Returns:
         Tuple of ``(annotated_df, review_df)`` where ``annotated_df`` is a sorted
-        copy of ``df`` with ``{var_name}_flag_id`` populated on all flagged/adjusted
-        rows, and ``review_df`` summarizes each episode (``flag_id``, ``status``,
+        copy of ``df`` with ``{var_name}_segment_id`` populated on all flagged/adjusted
+        rows, and ``review_df`` summarizes each episode (``segment_id``, ``status``,
         ``start``, ``end``, ``duration``, ``point_count``, ``min_value``,
         ``max_value``, ``comments``).
 
@@ -147,10 +147,10 @@ def summarize_qc_flags(
     raw_col = f"{var_name}_raw"
     status_col = f"{var_name}_result_status"
     comment_col = f"{var_name}_result_comment"
-    flag_id_col = f"{var_name}_flag_id"
+    segment_id_col = f"{var_name}_segment_id"
 
     review_cols = [
-        "flag_id",
+        "segment_id",
         "status",
         "start",
         "end",
@@ -161,7 +161,7 @@ def summarize_qc_flags(
         "comments",
     ]
 
-    data[flag_id_col] = pd.Series(pd.NA, index=data.index, dtype="Int64")
+    data[segment_id_col] = pd.Series(pd.NA, index=data.index, dtype="Int64")
 
     has_status = (
         data[status_col].notna() & (data[status_col].astype(str).str.strip() != "")
@@ -198,7 +198,7 @@ def summarize_qc_flags(
 
     new_episode = is_flagged & (~prev_flagged | time_break | status_break | comment_break)
     episode_nums = new_episode.cumsum()
-    data.loc[is_flagged, flag_id_col] = episode_nums[is_flagged].astype("Int64")
+    data.loc[is_flagged, segment_id_col] = episode_nums[is_flagged].astype("Int64")
 
     bounds_col = raw_col if raw_col in data.columns else value_col
 
@@ -208,7 +208,7 @@ def summarize_qc_flags(
     flagged_subset["_comment"] = comment_str[is_flagged]
 
     review_df = (
-        flagged_subset.groupby(flag_id_col)
+        flagged_subset.groupby(segment_id_col)
         .agg(
             status=(
                 "_status",
@@ -222,7 +222,7 @@ def summarize_qc_flags(
             comments=("_comment", lambda s: "; ".join(dict.fromkeys(x for x in s if x))),
         )
         .reset_index()
-        .rename(columns={flag_id_col: "flag_id"})
+        .rename(columns={segment_id_col: "segment_id"})
     )
     review_df["duration"] = review_df["end"] - review_df["start"]
 
@@ -231,33 +231,33 @@ def summarize_qc_flags(
 def plot_qc_review(
     df: pd.DataFrame,
     value_col: str,
-    manual_df: Optional[pd.DataFrame] = None,
-    manual_col: Optional[str] = None,
+    manual_line_dates: Optional[
+        Union[pd.DatetimeIndex, pd.Series, Iterable[Union[str, pd.Timestamp]]]
+    ] = None,
     title: Optional[str] = None,
-    label_flag_ids: bool = True,
+    label_segment_ids: bool = True,
     show: bool = True,
 ) -> go.Figure:
-    """Plot raw vs. QA/QC-filtered transducer data with hoverable `flag_id` markers.
+    """Plot raw vs. QA/QC-filtered transducer data with hoverable `segment_id` markers.
 
     Displays the full unedited series (from ``{var_name}_raw`` if present, else
     ``value_col``) in light gray, the accepted series
     (``{var_name}_result_status != 'Rejected'``) in blue, rejected points in red
     (plotted at their raw values so ``NaN``-nulled rejections remain visible),
     and ``'Accepted with Flags'`` points in orange—all with hover details
-    (``flag_id`` and ``{var_name}_result_comment``) to guide interactive review.
+    (``segment_id`` and ``{var_name}_result_comment``) to guide interactive review.
 
     Args:
         df: Input time-series DataFrame with a ``pd.DatetimeIndex`` and QA/QC flag
             columns (``{var_name}_result_status``, ``{var_name}_result_comment``,
-            optional ``{var_name}_raw``, and optional ``{var_name}_flag_id``
+            optional ``{var_name}_raw``, and optional ``{var_name}_segment_id``
             from ``summarize_qc_flags``).
         value_col: Column name of the sensor measurement to plot.
-        manual_df: Optional manual measurement DataFrame with a ``pd.DatetimeIndex``
-            to overlay as reference points. Defaults to ``None``.
-        manual_col: Column name in ``manual_df`` containing manual readings.
-            Defaults to ``value_col`` if ``manual_df`` is provided.
+        manual_line_dates: Optional list, Series, or DatetimeIndex of timestamps
+            or date strings to draw as vertical dashed lines. Defaults to
+            ``None``.
         title: Plot title. Defaults to a descriptive title using ``value_col``.
-        label_flag_ids: If ``True`` and ``{var_name}_flag_id`` exists, places
+        label_segment_ids: If ``True`` and ``{var_name}_segment_id`` exists, places
             episode ID labels directly above each flagged/adjusted cluster on
             the plot. Defaults to ``True``.
         show: If ``True``, calls ``fig.show()`` before returning the figure.
@@ -267,8 +267,8 @@ def plot_qc_review(
         Interactive Plotly ``Figure`` for QA/QC review.
 
     Raises:
-        TypeError: If ``df.index`` (or ``manual_df.index``) is not a ``pd.DatetimeIndex``.
-        KeyError: If ``value_col`` is missing from ``df`` (or ``manual_col`` from ``manual_df``).
+        TypeError: If ``df.index`` is not a ``pd.DatetimeIndex``.
+        KeyError: If ``value_col`` is missing from ``df``.
     """
     if not isinstance(df.index, pd.DatetimeIndex):
         raise TypeError("DataFrame index must be a pd.DatetimeIndex.")
@@ -280,7 +280,7 @@ def plot_qc_review(
     raw_col = f"{var_name}_raw"
     status_col = f"{var_name}_result_status"
     comment_col = f"{var_name}_result_comment"
-    flag_id_col = f"{var_name}_flag_id"
+    segment_id_col = f"{var_name}_segment_id"
 
     has_raw = raw_col in data.columns
     raw_series = data[raw_col] if has_raw else data[value_col]
@@ -323,6 +323,14 @@ def plot_qc_review(
     )
 
     # 2. Accepted series (Rejected rows masked out)
+    # Build segment_id labels aligned with the full sorted DataFrame
+    all_segment_ids = (
+        data[segment_id_col].astype("Int64").astype(str).replace("<NA>", "None")
+        if segment_id_col in data.columns
+        else pd.Series("N/A", index=data.index)
+    )
+
+    # 2. Accepted series (Rejected rows masked out)
     fig.add_trace(
         go.Scatter(
             x=data.index,
@@ -331,15 +339,21 @@ def plot_qc_review(
             name="Accepted",
             line=dict(color="#1f77b4", width=1.8),
             connectgaps=False,
-            hovertemplate="<b>Accepted</b><br>Time: %{x}<br>Value: %{y:.4f}<extra></extra>",
+            customdata=all_segment_ids.to_numpy(),
+            hovertemplate=(
+                "<b>Accepted</b><br>"
+                "Time: %{x}<br>"
+                "Value: %{y:.4f}<br>"
+                "segment_id: %{customdata}<extra></extra>"
+            ),
         )
     )
 
     # 3. Accepted with Flags (e.g., fixed offset, repaired plateau, uncorrected offset)
     if not flagged_df.empty:
-        flag_ids = (
-            flagged_df[flag_id_col].astype("Int64").astype(str).replace("<NA>", "None")
-            if flag_id_col in flagged_df.columns
+        segment_ids = (
+            flagged_df[segment_id_col].astype("Int64").astype(str).replace("<NA>", "None")
+            if segment_id_col in flagged_df.columns
             else pd.Series("N/A", index=flagged_df.index)
         )
         flag_comments = (
@@ -347,7 +361,7 @@ def plot_qc_review(
             if comment_col in flagged_df.columns
             else pd.Series("Accepted with Flags", index=flagged_df.index)
         )
-        flag_custom = np.column_stack([flag_ids.to_numpy(), flag_comments.to_numpy()])
+        flag_custom = np.column_stack([segment_ids.to_numpy(), flag_comments.to_numpy()])
 
         fig.add_trace(
             go.Scatter(
@@ -358,7 +372,7 @@ def plot_qc_review(
                 marker=dict(color="#ff7f0e", size=6, symbol="diamond-open"),
                 customdata=flag_custom,
                 hovertemplate=(
-                    "<b>Accepted with Flags (flag_id: %{customdata[0]})</b><br>"
+                    "<b>Accepted with Flags (segment_id: %{customdata[0]})</b><br>"
                     "Time: %{x}<br>"
                     "Value: %{y:.4f}<br>"
                     "Note: %{customdata[1]}<extra></extra>"
@@ -370,8 +384,8 @@ def plot_qc_review(
     if not rejected_df.empty:
         rej_y = raw_series.loc[is_rejected]
         rej_ids = (
-            rejected_df[flag_id_col].astype("Int64").astype(str).replace("<NA>", "None")
-            if flag_id_col in rejected_df.columns
+            rejected_df[segment_id_col].astype("Int64").astype(str).replace("<NA>", "None")
+            if segment_id_col in rejected_df.columns
             else pd.Series("N/A", index=rejected_df.index)
         )
         rej_comments = (
@@ -391,7 +405,7 @@ def plot_qc_review(
                 marker=dict(color="#d62728", size=7, symbol="circle"),
                 customdata=customdata,
                 hovertemplate=(
-                    "<b>Rejected (flag_id: %{customdata[0]})</b><br>"
+                    "<b>Rejected (segment_id: %{customdata[0]})</b><br>"
                     "Time: %{x}<br>"
                     "Raw Value: %{y:.4f}<br>"
                     "Reason: %{customdata[1]}<extra></extra>"
@@ -400,13 +414,13 @@ def plot_qc_review(
         )
 
     # 5. Optional direct text badges at each episode's peak point for fast scanning
-    if label_flag_ids and flag_id_col in data.columns:
+    if label_segment_ids and segment_id_col in data.columns:
         plot_height = data[value_col].combine_first(raw_series)
         data["_plot_y"] = plot_height
-        valid_episodes = data.dropna(subset=[flag_id_col, "_plot_y"])
+        valid_episodes = data.dropna(subset=[segment_id_col, "_plot_y"])
         if not valid_episodes.empty:
             ep_peaks = []
-            for fid, grp in valid_episodes.groupby(flag_id_col):
+            for fid, grp in valid_episodes.groupby(segment_id_col):
                 peak_idx = grp["_plot_y"].idxmax()
                 ep_peaks.append(
                     {
@@ -429,30 +443,33 @@ def plot_qc_review(
                 )
             )
 
-    # 6. Optional manual field visit overlay
-    if manual_df is not None:
-        if not isinstance(manual_df.index, pd.DatetimeIndex):
-            raise TypeError("`manual_df` index must be a pd.DatetimeIndex.")
-        m_col = manual_col or value_col
-        if m_col not in manual_df.columns:
-            raise KeyError(f"Manual column '{m_col}' not found in `manual_df`.")
-
-        m_sorted = manual_df.sort_index().dropna(subset=[m_col])
-        fig.add_trace(
-            go.Scatter(
-                x=m_sorted.index,
-                y=m_sorted[m_col],
-                mode="markers",
-                name="Manual measurement",
-                marker=dict(
-                    color="#2ca02c",
-                    size=9,
-                    symbol="diamond",
-                    line=dict(color="black", width=1),
-                ),
-                hovertemplate="<b>Manual Visit</b><br>Time: %{x}<br>Value: %{y:.4f}<extra></extra>",
-            )
+    
+   # 6. Optional dynamic vertical dashed lines for manual measurement dates
+    if manual_line_dates is not None:
+        line_idx = (
+            pd.DatetimeIndex(pd.to_datetime(list(manual_line_dates), errors="coerce"))
+            .dropna()
+            .unique()
         )
+        if len(line_idx) > 0:
+            for i, ts in enumerate(line_idx):
+                fig.add_shape(
+                    type="line",
+                    x0=ts,
+                    x1=ts,
+                    y0=0,
+                    y1=1,
+                    xref="x",
+                    yref="paper",
+                    line=dict(
+                        color="rgba(44, 160, 44, 0.75)",
+                        width=1.8,
+                        dash="dash",
+                    ),
+                    legendgroup="manual_visit",
+                    name="Manual visit",
+                    showlegend=(i == 0),  # Show only one entry in the legend
+                )
 
     fig.update_layout(
         title=title or f"QA/QC Review: {value_col}",
@@ -471,13 +488,13 @@ def plot_qc_review(
 def revert_qc_flags(
     df: pd.DataFrame,
     summary_df: pd.DataFrame,
-    flag_ids: Union[int, Iterable[int]],
+    segment_ids: Union[int, Iterable[int]],
     value_col: str = "Level",
     target_status: str = "Accepted",
     comment: Optional[str] = None,
 ) -> pd.DataFrame:
     """
-    Revert or downgrade selected QA/QC flag episodes by `flag_id`.
+    Revert or downgrade selected QA/QC flag episodes by `segment_id`.
 
     - Always restores `{var_name}_raw` into `value_col` so previously rejected
       (`NaN`) values become active again.
@@ -510,22 +527,22 @@ def revert_qc_flags(
         logger.warning("Empty `summary_df` provided; no flags reverted.")
         return df.copy()
 
-    required_summary_cols = {"flag_id", "start", "end"}
+    required_summary_cols = {"segment_id", "start", "end"}
     if not required_summary_cols.issubset(summary_df.columns):
         raise KeyError(
             f"`summary_df` must contain columns {sorted(required_summary_cols)}."
         )
 
     ids_to_revert = (
-        [int(flag_ids)]
-        if isinstance(flag_ids, (int, np.integer))
-        else [int(i) for i in flag_ids]
+        [int(segment_ids)]
+        if isinstance(segment_ids, (int, np.integer))
+        else [int(i) for i in segment_ids]
     )
-    matched = summary_df[summary_df["flag_id"].isin(ids_to_revert)]
+    matched = summary_df[summary_df["segment_id"].isin(ids_to_revert)]
 
-    missing_ids = set(ids_to_revert) - set(matched["flag_id"].dropna().astype(int))
+    missing_ids = set(ids_to_revert) - set(matched["segment_id"].dropna().astype(int))
     if missing_ids:
-        logger.warning("flag_id(s) %s not found in `summary_df`.", sorted(missing_ids))
+        logger.warning("segment_id(s) %s not found in `summary_df`.", sorted(missing_ids))
 
     if matched.empty:
         return df.copy()
@@ -546,7 +563,7 @@ def revert_qc_flags(
 
     n_reverted = int(revert_mask.sum())
     if n_reverted == 0:
-        logger.warning("Matched 0 rows in `df` for flag_id(s) %s.", ids_to_revert)
+        logger.warning("Matched 0 rows in `df` for segment_id(s) %s.", ids_to_revert)
         return data
 
     # Restore raw measurements into value_col for both target statuses
@@ -565,101 +582,13 @@ def revert_qc_flags(
         )
 
     logger.info(
-        "Updated %d '%s' row(s) across flag_id(s) %s -> '%s'.",
+        "Updated %d '%s' row(s) across segment_id(s) %s -> '%s'.",
         n_reverted,
         value_col,
         ids_to_revert,
         target_status,
     )
     return data
-
-#### QAQC Function Helper Functions
-
-def _find_best_lag(
-    lvl_diff: pd.Series,
-    baro_diff: pd.Series,
-    max_lag_steps: int,
-    step_hours: float,
-    min_overlap: int,
-    min_corr: float,
-    min_corr_gain: float,
-    min_peak_sharpness: float = 0.08,
-) -> Optional[Tuple[int, float, float, float]]:
-    """Return (best_lag, best_lag_hours, best_r, r_zero) if a sharp global offset is detected, else None.
-    Helper funtcion for baro alignment
-    """
-    lag_corrs: dict[int, float] = {}
-    for lag in range(-max_lag_steps, max_lag_steps + 1):
-        shifted_baro = baro_diff.shift(lag)
-        valid = pd.concat([lvl_diff, shifted_baro], axis=1, sort=False).dropna()
-        if len(valid) >= min_overlap:
-            r = float(valid.iloc[:, 0].corr(valid.iloc[:, 1]))
-            if np.isfinite(r):
-                lag_corrs[lag] = r
-
-    if not lag_corrs:
-        return None
-
-    r_zero = lag_corrs.get(0, np.nan)
-    best_lag = max(lag_corrs, key=lambda k: lag_corrs[k])
-    best_r = lag_corrs[best_lag]
-    best_lag_hours = best_lag * step_hours
-
-    if best_lag == 0 or best_r < min_corr:
-        return None
-    if not (np.isnan(r_zero) or (best_r - r_zero) >= min_corr_gain):
-        return None
-
-    # Require a sharp correlation peak vs adjacent lags (filters smooth diurnal/vadose phase lags)
-    neighbors = [lag_corrs[k] for k in (best_lag - 1, best_lag + 1) if k in lag_corrs]
-    if neighbors and (best_r - max(neighbors)) < min_peak_sharpness:
-        return None
-
-    return best_lag, best_lag_hours, best_r, r_zero
-
-def _append_qc_comment(
-    df: pd.DataFrame,
-    mask: pd.Series,
-    var_name: str,
-    comment: str,
-) -> pd.DataFrame:
-    """Append a non-duplicate QA/QC comment to rows matching ``mask``.
-
-    Leaves ``{var_name}_result_status`` untouched (suitable for valid adjustments
-    such as ``jumpfix`` or informational warnings like clock offsets).
-
-    Args:
-        df: Working DataFrame with a ``pd.DatetimeIndex``.
-        mask: Boolean Series aligned with ``df.index`` indicating rows to annotate.
-        var_name: Normalized parameter prefix (e.g., ``'level'``, ``'corrwl'``).
-        comment: Descriptive reason string to append (e.g., ``'fixed offset'``).
-
-    Returns:
-        The updated DataFrame with ``{var_name}_result_comment`` populated.
-    """
-    comment_col = f"{var_name}_result_comment"
-    if comment_col not in df.columns:
-        df[comment_col] = pd.Series(pd.NA, index=df.index, dtype="string")
-    else:
-        df[comment_col] = df[comment_col].astype("string")
-
-    target_mask = pd.Series(mask, index=df.index).fillna(False).astype(bool)
-    if not target_mask.any() or not comment or not comment.strip():
-        return df
-
-    clean_comment = comment.strip()
-    existing = df.loc[target_mask, comment_col]
-
-    def _merge_comment(val: object) -> str:
-        if pd.isna(val) or not str(val).strip():
-            return clean_comment
-        parts = [p.strip() for p in str(val).split(";") if p.strip()]
-        if clean_comment not in parts:
-            parts.append(clean_comment)
-        return "; ".join(parts)
-
-    df.loc[target_mask, comment_col] = existing.map(_merge_comment).astype("string")
-    return df
 
 def _apply_qc_flag(
     df: pd.DataFrame,
@@ -684,12 +613,19 @@ def _apply_qc_flag(
         return df
 
     df.loc[mask, status_col] = status
+
+    clean_comment = comment.strip()
     existing = df.loc[mask, comment_col]
-    df.loc[mask, comment_col] = np.where(
-        existing.isna() | (existing.astype(str).str.strip() == ""),
-        comment,
-        existing.astype(str) + "; " + comment,
-    )
+
+    def _merge_comment(val: object) -> str:
+        if pd.isna(val) or not str(val).strip():
+            return clean_comment
+        parts = [p.strip() for p in str(val).split(";") if p.strip()]
+        if clean_comment not in parts:
+            parts.append(clean_comment)
+        return "; ".join(parts)
+
+    df.loc[mask, comment_col] = existing.map(_merge_comment)
 
     if status == "Rejected" and set_rejected_nan:
         target = value_col if value_col and value_col in df.columns else None
@@ -701,91 +637,36 @@ def _apply_qc_flag(
 
     return df
 
-def _estimate_baro_slope(
-    level_series: pd.Series,
-    baro_series: pd.Series,
-    diff_periods: int = 6,
-    min_points: int = 10,
-    min_baro_delta: float = 0.02,
-) -> float:
-    """Estimate the barometric response slope (`d_level / d_baro`) via multi-step differences.
-
-    For unvented pressure transducers in feet against a barometer in feet, a 1:1
-    barometric pressure change produces a slope near 1.0 (even when a constant
-    Solinst zero-point offset has been subtracted). When the transducer was
-    recorded in meters instead of feet, the slope drops to ~0.3048 (1 / 3.28084).
-
-    Args:
-        level_series: Candidate segment of water-level readings.
-        baro_series: Aligned barometric readings on the same index.
-        diff_periods: Step lag for differencing (default 6 steps to capture
-            synoptic pressure changes over logger resolution noise).
-        min_points: Minimum valid paired differences required to compute a slope.
-        min_baro_delta: Minimum absolute barometric change (in baro units, e.g. ft)
-            to include a pair, avoiding division/regression on flat pressure noise.
-
-    Returns:
-        Estimated `d_level / d_baro` slope as a float, or `np.nan` if insufficient
-        barometric variation exists in the segment.
-    """
-    paired = pd.DataFrame({"lvl": level_series, "baro": baro_series}).dropna()
-    if len(paired) <= diff_periods + min_points:
-        return np.nan
-
-    d_lvl = paired["lvl"].diff(diff_periods)
-    d_baro = paired["baro"].diff(diff_periods)
-
-    valid = (
-        d_lvl.notna()
-        & d_baro.notna()
-        & np.isfinite(d_lvl)
-        & np.isfinite(d_baro)
-        & (d_baro.abs() >= min_baro_delta)
-    )
-    if int(valid.sum()) < min_points:
-        return np.nan
-
-    x = d_baro.loc[valid].to_numpy(dtype=float)
-    y = d_lvl.loc[valid].to_numpy(dtype=float)
-
-    # Zero-intercept least-squares slope: sum(x * y) / sum(x^2)
-    denom = float(np.dot(x, x))
-    if denom <= 0.0:
-        return np.nan
-
-    return float(np.dot(x, y) / denom)
-
 #### QAQC Functions
 
-def check_baro_alignment(
+def flag_missing_baro_dates(
     df: pd.DataFrame,
     baro_df: Optional[pd.DataFrame],
     level_col: str = "Level",
-    baro_col: str = "barolevel",
-    freq: str = "60min",
-    max_lag_hours: int = 3,
-    min_corr: float = 0.70,
-    min_corr_gain: float = 0.20,
-    min_peak_sharpness: float = 0.08,
-    max_r0: float = 0.50,
-    min_overlap: int = 168,
+    baro_col: str = "measuredlevel",
     max_baro_gap: Optional[str] = "2h",
-    window_days: int = 21,
-    min_shifted_hours: int = 72,
-    merge_gap_days: int = 3,
 ) -> pd.DataFrame:
-    """
-    Check barometric coverage and clock alignment between a water level DataFrame
-    and a separate barometric pressure DataFrame.
+    """Reject transducer rows that have no matching barometric reading within `max_baro_gap`.
 
-    - Rows lacking barometric coverage are flagged as `"Rejected"` and masked to
-      `np.nan` in `level_col` (preserving `{var_name}_raw`).
-    - Checks whole-record alignment first, then runs a conservative rolling
-      correlation across `window_days` requiring sustained runs (`>= min_shifted_hours`),
-      degraded zero-lag correlation (`r0 <= max_r0`), strong shifted correlation
-      (`r >= min_corr` and `r - r0 >= min_corr_gain`), and a sharp correlation
-      peak (`r[best_lag] - r[best_lag +/- 1] >= min_peak_sharpness`) to ignore
-      smooth diurnal/vadose phase lags.
+    Uses standardized `loggerloader` QA/QC flagging (`_apply_qc_flag`): rows
+    without barometric coverage are marked ``"Rejected"`` with comment
+    ``"missing barometric data"`` and set to ``NaN`` in ``level_col`` while
+    preserving ``{var_name}_raw``.
+
+    Args:
+        df: Transducer DataFrame with a ``pd.DatetimeIndex``.
+        baro_df: Barometric DataFrame with a ``pd.DatetimeIndex``. If ``None``
+            or empty, all valid rows in ``level_col`` are rejected.
+        level_col: Water level column name in ``df``. Defaults to ``"Level"``.
+        baro_col: Barometric pressure/level column name in ``baro_df``.
+            Defaults to ``"barolevel"``.
+        max_baro_gap: Maximum allowed time difference to count as a match
+            (e.g., ``"30min"``, ``"1h"``, ``"2h"``). If ``None``, any barometric
+            timestamp within the baro record bounds is accepted. Defaults to ``"2h"``.
+
+    Returns:
+        Sorted copy of ``df`` with standardized QA/QC status and comment flags
+        applied to rows lacking barometric coverage.
     """
     if not isinstance(df.index, pd.DatetimeIndex):
         raise TypeError("Input `df` must have a pd.DatetimeIndex.")
@@ -796,10 +677,9 @@ def check_baro_alignment(
     var_name = level_col.strip().lower()
     valid_level_mask = data[level_col].notna()
 
-    # 1. Reject all valid level rows if no barometer DataFrame or valid baro readings exist
     if baro_df is None or baro_df.empty:
         logger.warning(
-            "No barometric DataFrame provided; rejecting %d '%s' row(s).",
+            "No barometric DataFrame provided; flagging %d '%s' row(s).",
             int(valid_level_mask.sum()),
             level_col,
         )
@@ -807,7 +687,7 @@ def check_baro_alignment(
             data,
             mask=valid_level_mask,
             var_name=var_name,
-            status="Rejected",
+            status="Accepted with Flags",
             comment="missing barometric data",
             value_col=level_col,
         )
@@ -820,7 +700,7 @@ def check_baro_alignment(
     baro_series = pd.to_numeric(baro_df[baro_col], errors="coerce").sort_index().dropna()
     if baro_series.empty:
         logger.warning(
-            "Barometric column '%s' contains only NaNs; rejecting %d '%s' row(s).",
+            "Barometric column '%s' contains only NaNs; flagging %d '%s' row(s).",
             baro_col,
             int(valid_level_mask.sum()),
             level_col,
@@ -829,216 +709,41 @@ def check_baro_alignment(
             data,
             mask=valid_level_mask,
             var_name=var_name,
-            status="Rejected",
+            status="Accepted with Flags",
             comment="missing barometric data",
             value_col=level_col,
         )
 
-    # 2. Prepare differenced grid series from raw/source series BEFORE rejecting edge rows
-    raw_col = f"{var_name}_raw"
-    source_series = data[raw_col] if raw_col in data.columns else data[level_col]
-    lvl_grid = pd.to_numeric(source_series, errors="coerce").resample(freq).mean()
-    baro_grid = baro_series.resample(freq).mean()
-
-    step_td = pd.to_timedelta(freq)
-    step_hours = step_td.total_seconds() / 3600.0
-    max_lag_steps = int(round(max_lag_hours / step_hours))
-
-    lvl_diff = lvl_grid.diff()
-    baro_diff = baro_grid.diff()
-
-    # 3. Reject rows lacking barometric coverage on the current index
     tolerance = pd.to_timedelta(max_baro_gap) if max_baro_gap is not None else None
-    nearest_idx = baro_series.index.get_indexer(data.index, method="nearest", tolerance=tolerance)
-    in_bounds = (data.index >= baro_series.index.min()) & (data.index <= baro_series.index.max())
+    nearest_idx = baro_series.index.get_indexer(
+        data.index, method="nearest", tolerance=tolerance
+    )
+    in_bounds = (data.index >= baro_series.index.min()) & (
+        data.index <= baro_series.index.max()
+    )
     has_baro_mask = pd.Series(in_bounds & (nearest_idx != -1), index=data.index)
-    missing_baro_mask = data[level_col].notna() & (~has_baro_mask)
+    missing_baro_mask = valid_level_mask & (~has_baro_mask)
 
     if missing_baro_mask.any():
         logger.warning(
-            "Rejecting %d '%s' row(s) with no barometric coverage.",
+            "Flagging %d '%s' row(s) with no barometric coverage.",
             int(missing_baro_mask.sum()),
             level_col,
         )
-        data = _apply_qc_flag(
+        return _apply_qc_flag(
             data,
             mask=missing_baro_mask,
             var_name=var_name,
-            status="Rejected",
+            status="Accepted with Flags",
             comment="missing barometric data",
             value_col=level_col,
         )
 
-    if lvl_diff.dropna().count() < min_overlap or baro_diff.dropna().count() < min_overlap:
-        logger.info(
-            "Insufficient overlapping points (< %d) between '%s' and '%s' for clock-offset correlation.",
-            min_overlap,
-            level_col,
-            baro_col,
-        )
-        return data
-
-    # 4a. Check whole-record alignment first
-    global_offset = _find_best_lag(
-        lvl_diff=lvl_diff,
-        baro_diff=baro_diff,
-        max_lag_steps=max_lag_steps,
-        step_hours=step_hours,
-        min_overlap=min_overlap,
-        min_corr=min_corr,
-        min_corr_gain=min_corr_gain,
-        min_peak_sharpness=min_peak_sharpness,
+    logger.info(
+        "Barometric coverage check passed (all '%s' rows matched within %s).",
+        level_col,
+        max_baro_gap,
     )
-    if global_offset is not None:
-        _, best_lag_hours, best_r, r_zero = global_offset
-        recommended_shift = -best_lag_hours
-        msg = (
-            f"baro clock offset detected: {best_lag_hours:+.1f}h "
-            f"(apply shift {recommended_shift:+.1f}h; r={best_r:.3f} vs r0={r_zero:.3f})"
-        )
-        logger.warning("Barometric misalignment in '%s' - %s", level_col, msg)
-        surviving_mask = data[level_col].notna() & has_baro_mask
-        return _apply_qc_flag(
-            data,
-            mask=surviving_mask,
-            var_name=var_name,
-            status="Accepted with Flags",
-            comment=msg,
-            value_col=level_col,
-        )
-
-    # 4b. Conservative rolling-correlation scan for sustained partial-record shifts
-    if window_days and window_days > 0:
-        win_steps = max(min_overlap, int(round((window_days * 24.0) / step_hours)))
-        min_run_steps = max(1, int(round(min_shifted_hours / step_hours)))
-        aligned = pd.DataFrame({"lvl": lvl_diff, "baro": baro_diff})
-        roll_corrs: dict[int, pd.Series] = {}
-
-        # Compute +/- (max_lag_steps + 1) so boundary lags still have both neighbors for sharpness check
-        for lag in range(-(max_lag_steps + 1), max_lag_steps + 2):
-            roll_corrs[lag] = aligned["lvl"].rolling(win_steps, min_periods=min_overlap).corr(
-                aligned["baro"].shift(lag)
-            )
-
-        corr_df = pd.DataFrame(roll_corrs)
-        r0_series = corr_df[0]
-        candidate_cols = [c for c in range(-max_lag_steps, max_lag_steps + 1) if c != 0]
-
-        if candidate_cols:
-            sub_corr = corr_df[candidate_cols]
-            valid_rows = sub_corr.notna().any(axis=1)
-            if not valid_rows.any():
-                logger.info(
-                    "Barometric alignment check passed (%s grid, no clock offsets detected).",
-                    freq,
-                )
-                return data
-
-            best_lag_series = pd.Series(0, index=corr_df.index, dtype=int)
-            best_lag_series.loc[valid_rows] = sub_corr.loc[valid_rows].idxmax(axis=1).astype(int)
-            best_r_series = sub_corr.max(axis=1)
-
-            # Neighboring lag correlations (best_lag - 1 and best_lag + 1) for peak-sharpness test
-            lag_vals = best_lag_series.to_numpy()
-            row_idx = np.arange(len(corr_df))
-            col_lookup = {c: i for i, c in enumerate(corr_df.columns)}
-            corr_mat = corr_df.to_numpy()
-
-            left_col_idx = np.array([col_lookup[k - 1] for k in lag_vals])
-            right_col_idx = np.array([col_lookup[k + 1] for k in lag_vals])
-            left_r = corr_mat[row_idx, left_col_idx]
-            right_r = corr_mat[row_idx, right_col_idx]
-            neighbor_max = pd.Series(np.fmax(left_r, right_r), index=corr_df.index)
-
-            sharp_peak = (best_r_series - neighbor_max) >= min_peak_sharpness
-            r0_degraded = r0_series.isna() | (r0_series <= max_r0)
-            shifted_mask = (
-                r0_degraded
-                & sharp_peak
-                & (best_r_series >= min_corr)
-                & (r0_series.isna() | ((best_r_series - r0_series) >= min_corr_gain))
-            )
-            active_lag = best_lag_series.where(shifted_mask, 0)
-
-            # Filter out transient blips shorter than min_shifted_hours before expanding windows
-            run_id = (active_lag != active_lag.shift()).cumsum()
-            raw_spans: list[tuple[pd.Timestamp, pd.Timestamp, int, float, float]] = []
-            half_win = pd.Timedelta(hours=(win_steps * step_hours) / 2.0)
-
-            for _, grp in active_lag.groupby(run_id):
-                lag_val = int(grp.iloc[0])
-                if lag_val == 0 or len(grp) < min_run_steps:
-                    continue
-
-                approx_start = max(data.index.min(), grp.index.min() - half_win)
-                approx_end = min(data.index.max(), grp.index.max())
-                med_r = float(best_r_series.loc[grp.index].median())
-                med_r0 = float(r0_series.loc[grp.index].median())
-                raw_spans.append((approx_start, approx_end, lag_val, med_r, med_r0))
-
-            merge_gap = pd.Timedelta(days=max(0, merge_gap_days))
-            merged_spans: list[tuple[pd.Timestamp, pd.Timestamp, int, list[float], list[float]]] = []
-            for s_start, s_end, lag_val, med_r, med_r0 in sorted(raw_spans, key=lambda x: x[0]):
-                if (
-                    merged_spans
-                    and merged_spans[-1][2] == lag_val
-                    and s_start <= merged_spans[-1][1] + merge_gap
-                ):
-                    prev_s, prev_e, prev_lag, r_list, r0_list = merged_spans[-1]
-                    merged_spans[-1] = (
-                        prev_s,
-                        max(prev_e, s_end),
-                        prev_lag,
-                        r_list + [med_r],
-                        r0_list + [med_r0],
-                    )
-                else:
-                    merged_spans.append((s_start, s_end, lag_val, [med_r], [med_r0]))
-
-            summary_lines: list[str] = []
-            for approx_start, approx_end, lag_val, r_list, r0_list in merged_spans:
-                lag_h = lag_val * step_hours
-                recommended_shift = -lag_h
-                med_r = float(np.nanmedian(r_list))
-                med_r0 = float(np.nanmedian(r0_list))
-
-                msg = (
-                    f"partial baro clock offset detected (~{approx_start:%Y-%m-%d} to {approx_end:%Y-%m-%d}): "
-                    f"{lag_h:+.1f}h (apply shift {recommended_shift:+.1f}h; median r={med_r:.3f} vs r0={med_r0:.3f})"
-                )
-                span_mask = (
-                    data[level_col].notna()
-                    & has_baro_mask
-                    & (data.index >= approx_start)
-                    & (data.index <= approx_end)
-                )
-                if not span_mask.any():
-                    continue
-
-                data = _apply_qc_flag(
-                    data,
-                    mask=span_mask,
-                    var_name=var_name,
-                    status="Accepted with Flags",
-                    comment=msg,
-                    value_col=level_col,
-                )
-                summary_lines.append(
-                    f"  - ~{approx_start:%Y-%m-%d} to {approx_end:%Y-%m-%d}: "
-                    f"offset {lag_h:+.1f}h (apply {recommended_shift:+.1f}h; median r={med_r:.3f} vs r0={med_r0:.3f}, "
-                    f"{int(span_mask.sum())} rows)"
-                )
-
-            if summary_lines:
-                logger.warning(
-                    "Partial barometric misalignment in '%s' (%d approximate period(s) detected):\n%s",
-                    level_col,
-                    len(summary_lines),
-                    "\n".join(summary_lines),
-                )
-                return data
-
-    logger.info("Barometric alignment check passed (%s grid, no clock offsets detected).", freq)
     return data
 
 def detect_transducer_spikes(
@@ -1476,16 +1181,16 @@ def detect_out_of_range(
 
     return data
 
-def fix_transducer_offsets(
+def detect_transducer_offsets(
     df: pd.DataFrame,
     value_col: str,
     manual_dates: Optional[Union[pd.DatetimeIndex, pd.Series, Iterable]] = None,
     jumptol: float = 0.5,
-    window: int = 5,
+    window: int = 3,
     min_duration: str = "30D",
     manual_days_only: Optional[bool] = None,
     apply_after: bool = True,
-    max_gap: str = "6h",
+    max_gap: str = "12h",
 ) -> pd.DataFrame:
     """Detect and remove long-term step/datum offsets in continuous transducer data.
 
@@ -1504,7 +1209,7 @@ def fix_transducer_offsets(
         jumptol: Minimum persistent step change threshold (in ``value_col``
             units) required to flag/correct an offset. Defaults to ``0.5``.
         window: Number of non-null readings immediately before and after a step
-            used to compute the exact step magnitude. Defaults to ``5``.
+            used to compute the exact step magnitude. Defaults to ``3``.
         min_duration: Minimum elapsed time that both the pre-jump baseline and
             post-jump datum must persist without returning to the prior level.
             Defaults to ``'30D'``.
@@ -1520,7 +1225,7 @@ def fix_transducer_offsets(
         max_gap: Maximum elapsed time allowed between consecutive points when
             evaluating step jumps; jumps across larger gaps are always ignored
             (not flagged or corrected), regardless of manual visits. Defaults
-            to ``'6h'``.
+            to ``'12h'``.
 
     Returns:
         Sorted copy of ``df`` with offset-corrected values in ``value_col`` and
@@ -1615,6 +1320,18 @@ def fix_transducer_offsets(
         pre_dur_start_idx = int(times.searchsorted(pre_dur_start_ts, side="left"))
         post_dur_end_idx = int(times.searchsorted(post_dur_end_ts, side="right"))
 
+        # Guard against gaps inside the window reducing the actual elapsed span
+        if (
+            pre_dur_start_idx >= idx
+            or post_dur_end_idx <= idx
+        ):
+            logger.debug(
+                "Actual pre/post span around %s is shorter than min_duration='%s'; skipped.",
+                ts,
+                min_duration,
+            )
+            continue
+
         long_pre_vals = vals[pre_dur_start_idx:idx]
         long_post_vals = vals[idx:post_dur_end_idx]
 
@@ -1657,6 +1374,60 @@ def fix_transducer_offsets(
             )
             continue
 
+        long_pre_vals = vals[pre_dur_start_idx:idx]
+        long_post_vals = vals[idx:post_dur_end_idx]
+
+        head_pre_vals = vals[pre_dur_start_idx : min(idx, pre_dur_start_idx + window)]
+        local_pre_vals = vals[max(pre_dur_start_idx, idx - window) : idx]
+        local_post_vals = vals[idx : min(post_dur_end_idx, idx + window)]
+        tail_post_vals = vals[max(idx, post_dur_end_idx - window) : post_dur_end_idx]
+
+        if (
+            len(long_pre_vals) == 0
+            or len(long_post_vals) == 0
+            or len(head_pre_vals) == 0
+            or len(local_pre_vals) == 0
+            or len(local_post_vals) == 0
+            or len(tail_post_vals) == 0
+        ):
+            continue
+
+        head_pre_med = float(np.median(head_pre_vals))
+        long_pre_med = float(np.median(long_pre_vals))
+        long_post_med = float(np.median(long_post_vals))
+        local_pre_med = float(np.median(local_pre_vals))
+        local_post_med = float(np.median(local_post_vals))
+        tail_post_med = float(np.median(tail_post_vals))
+
+        local_step = local_post_med - local_pre_med
+        long_step = long_post_med - long_pre_med
+        tail_step = tail_post_med - long_pre_med
+        full_span_step = tail_post_med - head_pre_med
+
+        post_shifted = (long_post_vals - long_pre_med) * np.sign(local_step)
+        if np.mean(post_shifted > jumptol) < 0.8:
+            continue
+
+        if (
+            abs(local_step) <= jumptol
+            or abs(long_step) <= jumptol
+            or abs(tail_step) <= jumptol
+            or abs(full_span_step) <= jumptol
+            or np.sign(local_step) != np.sign(long_step)
+            or np.sign(local_step) != np.sign(tail_step)
+            or np.sign(local_step) != np.sign(full_span_step)
+        ):
+            logger.debug(
+                "Rejected non-persistent shift at %s "
+                "(local=%.4f, long=%.4f, tail=%.4f, full_span=%.4f).",
+                ts,
+                local_step,
+                long_step,
+                tail_step,
+                full_span_step,
+            )
+            continue
+
         if manual_days_only and not is_manual_day:
             range_mask = (
                 (data.index >= ts) if apply_after else (data.index < ts)
@@ -1677,7 +1448,7 @@ def fix_transducer_offsets(
     # 3. Delegate verified offsets (and their flagging) to `correct_step_offset`
     manual_episodes = 0
     for ts, step, is_manual_day in verified_offsets:
-        ep_status = "Accepted" if is_manual_day else "Accepted with Flags"
+        ep_status = "Accepted with Flags"
         ep_comment = "offset (manual visit)" if is_manual_day else "offset"
         if is_manual_day:
             manual_episodes += 1
@@ -2292,7 +2063,7 @@ def correct_step_offset(
     value_col: str,
     offset_date: Union[str, pd.Timestamp],
     offset: Optional[float] = None,
-    window: int = 5,
+    window: int = 3,
     apply_after: bool = True,
     status: str = "Accepted with Flags",
     comment: str = "manual offset correction",
@@ -2304,8 +2075,9 @@ def correct_step_offset(
     the difference between the post-step median (up to ``window`` valid readings
     starting at the snapped timestamp) and the pre-step median (up to ``window``
     valid readings immediately before it). Shifts readings at/after the step
-    (``apply_after=True``) or before the step (``apply_after=False``) and flags
-    the transition point via ``_apply_qc_flag``.
+    (``apply_after=True``) or before the step (``apply_after=False``), writes
+    corrected values directly to ``value_col`` (preserving ``{var_name}_raw``),
+    and flags all non-null shifted readings via ``_apply_qc_flag``.
 
     Args:
         df: Input time-series DataFrame indexed by a ``pd.DatetimeIndex``.
@@ -2324,14 +2096,15 @@ def correct_step_offset(
             (``>= snapped_ts``) to match the earlier datum. If ``False``, shifts
             readings before the step (``< snapped_ts``) to match the newer
             datum. Defaults to ``True``.
-        status: QA/QC status recorded on the transition point. Defaults to
+        status: QA/QC status recorded on the shifted readings. Defaults to
             ``'Accepted with Flags'``.
-        comment: QA/QC comment recorded on the transition point. Defaults to
+        comment: QA/QC comment recorded on the shifted readings. Defaults to
             ``'manual offset correction'``.
 
     Returns:
-        Sorted copy of ``df`` with the step offset removed and populated
-        ``{var_name}_result_status`` and ``{var_name}_result_comment`` columns.
+        Sorted copy of ``df`` with the step offset removed in ``value_col`` and
+        populated ``{var_name}_result_status`` and ``{var_name}_result_comment``
+        columns.
 
     Raises:
         TypeError: If ``df.index`` is not a ``pd.DatetimeIndex``.
@@ -2351,9 +2124,7 @@ def correct_step_offset(
     data = df.copy().sort_index()
     var_name = value_col.strip().lower()
     series = pd.to_numeric(data[value_col], errors="coerce").astype(float)
-
-    target_col = f"{var_name}_offset_corrected"
-    data[target_col] = series.copy()
+    data[value_col] = series.copy()
 
     post_valid = series.loc[data.index >= target_ts].dropna()
     if post_valid.empty:
@@ -2377,20 +2148,21 @@ def correct_step_offset(
 
     if apply_after:
         affected_mask = data.index >= snapped_ts
-        data.loc[affected_mask, target_col] -= step
+        data.loc[affected_mask, value_col] -= step
     else:
         affected_mask = data.index < snapped_ts
-        data.loc[affected_mask, target_col] += step
+        data.loc[affected_mask, value_col] += step
 
     flag_mask = affected_mask & data[value_col].notna()
 
     logger.info(
-        "Applied step offset correction of %+.4f at %s in '%s' (applied %+.4f %s).",
+        "Applied step offset correction of %+.4f at %s in '%s' (applied %+.4f %s, %d rows flagged).",
         step,
         snapped_ts,
         value_col,
         -step if apply_after else step,
         "after" if apply_after else "before",
+        int(flag_mask.sum()),
     )
 
     return _apply_qc_flag(
@@ -2598,12 +2370,12 @@ def flag_recovery_tails(
         comment="post-visit conductivity stabilization tail",
         value_col=value_col,
     )
-#################################################################
-###   OLD FUNCTIONS
 
+#### SUPPLEMENTARY QAQC FUNCTIONS
+# these functions don't use the typical process
 def drop_duplicates_with_index(
     df: pd.DataFrame,
-    subset: Optional[Iterable[str]] = ['Level', 'Temperature'],
+    subset: Optional[Iterable[str]] = None,
     keep: Literal["first", "last", False] = "first",
     include_index: bool = True,
 ) -> pd.DataFrame:
@@ -2617,8 +2389,10 @@ def drop_duplicates_with_index(
     Args:
         df (pd.DataFrame): Input DataFrame (typically with a DatetimeIndex).
         subset (iterable of str, optional): Column names to evaluate. If None,
-            all columns in the DataFrame are evaluated alongside the index.
-            Defaults to None.
+            all numeric columns in the DataFrame are evaluated alongside the
+            index (falling back to all columns if no numeric columns exist).
+            If some requested columns are missing, logs a warning and evaluates
+            only the columns found in `df`. Defaults to None.
         keep (str or False, optional): Which duplicate record to retain:
             * 'first': Keeps the first occurrence.
             * 'last': Keeps the last occurrence.
@@ -2628,10 +2402,11 @@ def drop_duplicates_with_index(
             duplicate evaluation. Defaults to True.
 
     Returns:
-        pd.DataFrame: Cleaned DataFrame with repeating records removed.
+        pd.DataFrame: Sorted copy of the DataFrame with repeating records removed.
 
     Raises:
-        KeyError: If any column in `subset` is not present in `df`.
+        KeyError: If `subset` is provided and none of the requested columns are
+            present in `df`.
     """
     if df.empty:
         return df.copy()
@@ -2665,13 +2440,31 @@ def drop_duplicates_with_index(
 
     # 2. Determine evaluation columns
     if subset is not None:
-        subset_cols = list(subset)
-        missing = set(subset_cols) - set(df.columns)
+        requested_cols = list(subset)
+        subset_cols = [col for col in requested_cols if col in df.columns]
+        missing = [col for col in requested_cols if col not in df.columns]
+
         if missing:
-            raise KeyError(f"Columns not found in DataFrame: {missing}")
-        eval_cols = subset_cols + temp_idx_cols
+            if not subset_cols:
+                raise KeyError(
+                    f"None of the requested subset columns were found in DataFrame: {missing}"
+                )
+            logger.warning(
+                "Subset columns not found in DataFrame and will be ignored: %s. "
+                "Evaluating across: %s.",
+                missing,
+                subset_cols,
+            )
     else:
-        eval_cols = None 
+        subset_cols = df.select_dtypes(include="number").columns.tolist()
+        if not subset_cols:
+            logger.warning(
+                "No numeric columns found for duplicate evaluation; falling back to all columns."
+            )
+            subset_cols = df.columns.tolist()
+
+    eval_cols = subset_cols + temp_idx_cols
+    eval_label = subset_cols
 
     # 3. Drop exact duplicates
     clean_df = temp_df.drop_duplicates(subset=eval_cols, keep=keep)
@@ -2680,205 +2473,402 @@ def drop_duplicates_with_index(
         clean_df = clean_df.drop(columns=temp_idx_cols)
 
     dropped_count = initial_count - len(clean_df)
+    scope_label = "index and columns" if include_index else "columns only"
 
     if dropped_count > 0:
         logger.info(
-            f"Dropped {dropped_count} identical repeating rows evaluated across "
-            f"index and columns: {list(subset) if subset else 'all columns'}."
+            "Dropped %d identical repeating rows evaluated across %s: %s.",
+            dropped_count,
+            scope_label,
+            eval_label,
         )
     else:
         logger.info("No identical repeating records found.")
 
-    return clean_df
+    return clean_df.sort_index()
 
-def resolve_duplicate_transducer_records(
+def detect_transducer_overlaps(
     df: pd.DataFrame,
     source_col: str = "filename",
-    datetime_col: Optional[str] = None,
+    manual_dates: Optional[
+        Union[pd.DatetimeIndex, pd.Series, Iterable[Union[str, pd.Timestamp]]]
+    ] = None,
+    manual_window: str = "2h",
     round_freq: Optional[str] = "min",
-    episode_gap_threshold: str = "1D",
-    action: Literal["report", "flag", "drop"] = "drop",
-    keep: Literal["first", "last", False] = "last",
-) -> Tuple[pd.DataFrame, pd.DataFrame]:
-    """Detects, logs, and resolves overlapping duplicate transducer records.
+) -> pd.DataFrame:
+    """Detect overlapping transducer files and classify likely swap vs. wrong-file scenarios.
 
-    Groups non-contiguous overlap periods into distinct episodes, identifies
-    which loggers were involved in each episode, and resolves them based on
-    deployment start dates.
+    Evaluates pairwise timestamp overlaps between distinct ``source_col`` values
+    (ordered by each file's earliest timestamp). A pair is classified as
+    ``'transducer_swap'`` when ``older_start < newer_start`` and ``newer_start``
+    falls within ``manual_window`` of a timestamp in ``manual_dates``—even if
+    the outgoing logger continued recording past the end of the replacement
+    logger. All other overlaps are classified as ``'ambiguous_or_wrong_file'``.
 
     Args:
-        df (pd.DataFrame): Transducer DataFrame (indexed or column).
-        source_col (str, optional): Column name identifying the source file or
-            logger. Defaults to 'filename'.
-        datetime_col (str, optional): Name of the timestamp column. If None,
-            checks index, then 'DateTime', then 'readingdate'. Defaults to None.
-        round_freq (str, optional): Pandas offset alias to snap timestamps (e.g.,
-            'min', '15min'). Defaults to 'min'.
-        episode_gap_threshold (str, optional): Inactivity gap used to split
-            overlaps into separate episodes (e.g., '1D', '12h'). Defaults to '1D'.
-        action (str, optional): 'report', 'flag', or 'drop'. Defaults to 'drop'.
-        keep (str or False, optional): 'last' (replacement logger), 'first'
-            (outgoing logger), or False (drop all). Defaults to 'last'.
+        df: Input transducer DataFrame indexed by a ``pd.DatetimeIndex``.
+        source_col: Column identifying the source logger/file. Defaults to
+            ``'filename'``.
+        manual_dates: Optional manual field-visit timestamps (e.g.,
+            ``manual_df.index``) used to confirm transducer swaps. Defaults to
+            ``None``.
+        manual_window: Maximum absolute time difference allowed between
+            ``newer_start`` and the nearest manual measurement to confirm a
+            swap. Defaults to ``'2h'``.
+        round_freq: Optional pandas offset alias used to snap timestamps when
+            checking for overlaps (e.g., ``'min'``, ``'15min'``). Defaults to
+            ``'min'``.
 
     Returns:
-        tuple[pd.DataFrame, pd.DataFrame]:
-            * clean_df: Processed DataFrame.
-            * summary_df: Table listing every distinct overlap episode.
+        Summary DataFrame with one row per overlapping file pair.
     """
-    data = df.copy()
-    had_datetime_index = isinstance(data.index, pd.DatetimeIndex)
+    if not isinstance(df.index, pd.DatetimeIndex):
+        raise TypeError("Input `df` must have a pd.DatetimeIndex.")
+    if source_col not in df.columns:
+        raise KeyError(f"Column '{source_col}' not found in DataFrame.")
 
-    # 1. Resolve timestamp series
-    if datetime_col is not None:
-        if datetime_col not in data.columns:
-            raise KeyError(f"Column '{datetime_col}' not found in DataFrame.")
-        ts_series = pd.to_datetime(data[datetime_col])
-    elif had_datetime_index:
-        ts_series = data.index.to_series()
-    elif "DateTime" in data.columns:
-        datetime_col = "DateTime"
-        ts_series = pd.to_datetime(data["DateTime"])
-    elif "readingdate" in data.columns:
-        datetime_col = "readingdate"
-        ts_series = pd.to_datetime(data["readingdate"])
-    else:
-        raise ValueError(
-            "Could not identify datetime values. Provide `datetime_col` "
-            "or ensure the DataFrame has a DatetimeIndex."
-        )
-
-    # 2. Align timestamps via rounding
-    if round_freq:
-        logger.info(
-            f"Rounding timestamps to nearest '{round_freq}' for duplicate alignment."
-        )
-        ts_series = ts_series.dt.round(round_freq)
-
-    data["_ts_temp"] = ts_series.values
-    dup_mask = data["_ts_temp"].duplicated(keep=False)
-    total_dup_rows = dup_mask.sum()
-
-    summary_columns = [
-        "episode",
+    summary_cols = [
+        "older_file",
+        "older_start",
+        "older_end",
+        "newer_file",
+        "newer_start",
+        "newer_end",
         "overlap_start",
         "overlap_end",
-        "total_rows_involved",
-        "unique_timestamps",
-        "sources_involved",
-        "files_by_start_date",
+        "overlap_timestamps",
+        "near_manual_visit",
+        "nearest_manual_delta",
+        "is_nested",
+        "likely_scenario",
     ]
 
-    if total_dup_rows == 0:
-        data.drop(columns=["_ts_temp"], inplace=True)
-        if action == "flag":
-            data["is_duplicate_timestamp"] = False
-        logger.info("No duplicate timestamps detected.")
-        return data, pd.DataFrame(columns=summary_columns)
+    if df.empty or df[source_col].nunique(dropna=True) < 2:
+        logger.info("Fewer than 2 source files present; no file overlaps detected.")
+        return pd.DataFrame(columns=summary_cols)
 
-    # 3. Determine overall file deployment order
-    has_source = source_col in data.columns
-    if has_source:
-        file_start_dates = data.groupby(source_col)["_ts_temp"].min()
-        data["_file_start"] = data[source_col].map(file_start_dates)
-    else:
-        logger.warning(
-            f"Column '{source_col}' not found. Cannot determine deployment order; "
-            "falling back to current row sequence."
-        )
-        data["_file_start"] = 0
+    data = df[[source_col]].copy().sort_index()
+    ts_series = data.index.to_series()
+    if round_freq:
+        ts_series = ts_series.dt.round(round_freq)
+    data["_ts_round"] = ts_series.to_numpy()
 
-    # 4. Cluster duplicate timestamps into distinct episodes
-    dup_rows = data[dup_mask].copy()
-    unique_dup_ts = dup_rows["_ts_temp"].drop_duplicates().sort_values()
-
-    gap_delta = pd.to_timedelta(episode_gap_threshold)
-    # New episode starts when the jump between duplicate timestamps exceeds threshold
-    episode_ids = (unique_dup_ts.diff() > gap_delta).cumsum() + 1
-    ts_to_episode = pd.Series(episode_ids.values, index=unique_dup_ts)
-    dup_rows["_episode"] = dup_rows["_ts_temp"].map(ts_to_episode)
-
-    # 5. Build multi-episode summary table
-    episode_records = []
-    for ep_id, group in dup_rows.groupby("_episode"):
-        ep_sources = list(group[source_col].unique()) if has_source else []
-        if has_source:
-            ordered_files = file_start_dates.loc[ep_sources].sort_values()
-            ep_file_order = [
-                f"{fname} (started {start})"
-                for fname, start in ordered_files.items()
-            ]
+    # Timezone-safe manual visit index for proximity matching
+    manual_idx = pd.DatetimeIndex([])
+    manual_tol = pd.to_timedelta(manual_window)
+    if manual_dates is not None:
+        if isinstance(manual_dates, pd.DatetimeIndex):
+            manual_idx = manual_dates
         else:
-            ep_file_order = []
+            manual_idx = pd.DatetimeIndex(
+                pd.to_datetime(list(manual_dates), errors="coerce")
+            )
+        manual_idx = manual_idx.dropna()
+        if not manual_idx.empty:
+            if data.index.tz is not None and manual_idx.tz is None:
+                manual_idx = manual_idx.tz_localize(data.index.tz)
+            elif data.index.tz is None and manual_idx.tz is not None:
+                manual_idx = manual_idx.tz_localize(None)
+            elif data.index.tz is not None and manual_idx.tz is not None:
+                manual_idx = manual_idx.tz_convert(data.index.tz)
+            manual_idx = manual_idx.sort_values().unique()
 
-        record = {
-            "episode": ep_id,
-            "overlap_start": group["_ts_temp"].min(),
-            "overlap_end": group["_ts_temp"].max(),
-            "total_rows_involved": len(group),
-            "unique_timestamps": group["_ts_temp"].nunique(),
-            "sources_involved": ep_sources,
-            "files_by_start_date": ep_file_order,
-        }
-        episode_records.append(record)
-        logger.warning(
-            f"Episode {ep_id}: Overlap from {record['overlap_start']} to {record['overlap_end']} "
-            f"({record['total_rows_involved']} rows, {record['unique_timestamps']} unique timestamps) "
-            f"involving: {ep_sources}."
+    # Per-file bounds sorted chronologically by start timestamp
+    file_stats = (
+        data.dropna(subset=[source_col])
+        .groupby(source_col)
+        .agg(
+            file_start=("_ts_round", "min"),
+            file_end=("_ts_round", "max"),
         )
-
-    summary_df = pd.DataFrame(episode_records)
-
-    # 6. Execute action
-    if action == "flag":
-        data["is_duplicate_timestamp"] = dup_mask
-        data.drop(
-            columns=["_ts_temp", "_file_start"], inplace=True, errors="ignore"
-        )
-        return data, summary_df
-
-    elif action == "drop":
-        # Sort so older logger is first, replacement logger is last
-        data = data.sort_values(
-            by=["_ts_temp", "_file_start"], ascending=[True, True]
-        )
-        data = data.drop_duplicates(subset=["_ts_temp"], keep=keep)
-
-        rows_dropped = (
-            total_dup_rows - len(unique_dup_ts)
-            if keep in ("first", "last")
-            else total_dup_rows
-        )
-        data.drop(
-            columns=["_ts_temp", "_file_start"], inplace=True, errors="ignore"
-        )
-
-        if had_datetime_index:
-            data = data.sort_index()
-        elif datetime_col:
-            data = data.sort_values(by=datetime_col)
-
-        logger.info(
-            f"Dropped {rows_dropped} rows across {len(summary_df)} overlap episode(s) using keep='{keep}'."
-        )
-        return data, summary_df
-
-    data.drop(
-        columns=["_ts_temp", "_file_start"], inplace=True, errors="ignore"
+        .sort_values(["file_start", "file_end"])
     )
-    return data, summary_df
+    files_ordered = list(file_stats.index)
 
+    # Precompute unique rounded timestamp sets per file for fast overlap checks
+    ts_sets = {
+        fname: set(grp["_ts_round"].dropna())
+        for fname, grp in data.groupby(source_col)
+    }
 
+    records = []
+    for i in range(len(files_ordered)):
+        older_file = files_ordered[i]
+        older_start = file_stats.loc[older_file, "file_start"]
+        older_end = file_stats.loc[older_file, "file_end"]
+        older_ts = ts_sets[older_file]
 
-def jump_matching(old_data, new_data, old_value='measuredlevel', new_value="Level"):
-    '''Finds value to correct major jumps between old dataset and new dataset by finding the most 
-    recent old_value in the old_data and the oldest new_value in the new_data and returning
-    the difference between the two values. This is essentially a specific case of jumpfix, where
-    we are only trying to fix a jump where two separate records will meet'''
-    old_value = old_data.loc[old_data.index.max(), old_value]
-    new_value = new_data.loc[new_data.index.max(), new_value]
-    add_value = (old_value-new_value).round(3)
-    return(add_value)
+        for j in range(i + 1, len(files_ordered)):
+            newer_file = files_ordered[j]
+            newer_start = file_stats.loc[newer_file, "file_start"]
+            newer_end = file_stats.loc[newer_file, "file_end"]
 
+            # Skip pairs whose date ranges don't overlap
+            if newer_start > older_end:
+                continue
+
+            shared_ts = older_ts & ts_sets[newer_file]
+            if not shared_ts:
+                continue
+
+            overlap_start = min(shared_ts)
+            overlap_end = max(shared_ts)
+            is_nested = newer_end < older_end
+
+            near_manual = False
+            nearest_delta = pd.NaT
+            if not manual_idx.empty:
+                nearest_loc = manual_idx.get_indexer([newer_start], method="nearest")[0]
+                nearest_delta = abs(newer_start - manual_idx[nearest_loc])
+                near_manual = bool(nearest_delta <= manual_tol)
+
+            if older_start < newer_start and near_manual:
+                scenario = "transducer_swap"
+            else:
+                scenario = "ambiguous_or_wrong_file"
+
+            records.append(
+                {
+                    "older_file": older_file,
+                    "older_start": older_start,
+                    "older_end": older_end,
+                    "newer_file": newer_file,
+                    "newer_start": newer_start,
+                    "newer_end": newer_end,
+                    "overlap_start": overlap_start,
+                    "overlap_end": overlap_end,
+                    "overlap_timestamps": len(shared_ts),
+                    "near_manual_visit": near_manual,
+                    "nearest_manual_delta": nearest_delta,
+                    "is_nested": is_nested,
+                    "likely_scenario": scenario,
+                }
+            )
+
+    if not records:
+        logger.info("No overlapping transducer files detected.")
+        return pd.DataFrame(columns=summary_cols)
+
+    return pd.DataFrame(records, columns=summary_cols)
+
+def remove_duplicate_transducers(
+    df: pd.DataFrame,
+    overlap_summary_df: Optional[pd.DataFrame] = None,
+    source_col: str = "filename",
+    drop_files: Optional[Iterable[str]] = None,
+    auto_resolve_swaps: bool = True,
+    manual_dates: Optional[
+        Union[pd.DatetimeIndex, pd.Series, Iterable[Union[str, pd.Timestamp]]]
+    ] = None,
+    manual_window: str = "2h",
+    round_freq: Optional[str] = "min",
+) -> pd.DataFrame:
+    """Remove duplicate/conflicting transducer records before QA/QC initialization.
+
+    - Completely removes all rows whose ``source_col`` is in ``drop_files``
+      (for known wrong-file uploads).
+    - For each pair in ``overlap_summary_df`` classified as
+      ``'transducer_swap'`` (when ``auto_resolve_swaps=True``), drops all rows
+      from ``older_file`` at or after ``newer_start`` (including any
+      non-overlapping trailing data recorded after the swap).
+    - Logs a warning for any remaining ``'ambiguous_or_wrong_file'`` overlaps
+      without deleting them so they can be reviewed and passed to ``drop_files``.
+
+    Args:
+        df: Input transducer DataFrame indexed by a ``pd.DatetimeIndex``.
+        overlap_summary_df: Optional output from ``detect_transducer_overlaps``.
+            If ``None``, runs ``detect_transducer_overlaps`` automatically.
+        source_col: Column identifying the source logger/file. Defaults to
+            ``'filename'``.
+        drop_files: Optional iterable of filenames to remove completely from
+            ``df``. Defaults to ``None``.
+        auto_resolve_swaps: If ``True``, automatically trims ``older_file``
+            starting at ``newer_start`` for ``'transducer_swap'`` pairs.
+            Defaults to ``True``.
+        manual_dates: Passed to ``detect_transducer_overlaps`` when
+            ``overlap_summary_df`` is ``None``. Defaults to ``None``.
+        manual_window: Passed to ``detect_transducer_overlaps`` when
+            ``overlap_summary_df`` is ``None``. Defaults to ``'2h'``.
+        round_freq: Passed to ``detect_transducer_overlaps`` when
+            ``overlap_summary_df`` is ``None``. Defaults to ``'min'``.
+
+    Returns:
+        Sorted copy of ``df`` with resolved/explicitly dropped rows removed.
+    """
+    if not isinstance(df.index, pd.DatetimeIndex):
+        raise TypeError("Input `df` must have a pd.DatetimeIndex.")
+    if source_col not in df.columns:
+        raise KeyError(f"Column '{source_col}' not found in DataFrame.")
+
+    data = df.copy().sort_index()
+    initial_rows = len(data)
+
+    # 1. Explicit full-file removal (Scenario B)
+    if drop_files is not None:
+        files_to_drop = set(drop_files)
+        explicit_mask = data[source_col].isin(files_to_drop)
+        n_explicit = int(explicit_mask.sum())
+        if n_explicit > 0:
+            data = data.loc[~explicit_mask]
+            logger.info(
+                "Dropped %d row(s) from explicitly specified bad file(s): %s.",
+                n_explicit,
+                sorted(files_to_drop),
+            )
+        else:
+            logger.warning(
+                "No rows matched `drop_files`=%s in column '%s'.",
+                sorted(files_to_drop),
+                source_col,
+            )
+
+    # 2. Detect overlaps on remaining data if summary not supplied
+    if overlap_summary_df is None:
+        overlaps = detect_transducer_overlaps(
+            data,
+            source_col=source_col,
+            manual_dates=manual_dates,
+            manual_window=manual_window,
+            round_freq=round_freq,
+        )
+    else:
+        overlaps = overlap_summary_df.copy()
+
+    if overlaps.empty:
+        return data
+
+    # Re-filter summary in case explicit drop_files already resolved pairs
+    remaining_files = set(data[source_col].dropna().unique())
+    overlaps = overlaps[
+        overlaps["older_file"].isin(remaining_files)
+        & overlaps["newer_file"].isin(remaining_files)
+    ]
+    if overlaps.empty:
+        return data
+
+    ts_check = data.index.to_series()
+    if round_freq:
+        ts_check = ts_check.dt.round(round_freq)
+
+    # 3. Auto-resolve confirmed transducer swaps (Scenario A)
+    swaps = overlaps[overlaps["likely_scenario"] == "transducer_swap"]
+    if auto_resolve_swaps and not swaps.empty:
+        drop_swap_mask = pd.Series(False, index=data.index)
+        for _, row in swaps.iterrows():
+            pair_mask = (data[source_col] == row["older_file"]) & (
+                ts_check >= row["newer_start"]
+            )
+            n_pair = int(pair_mask.sum())
+            if n_pair > 0:
+                drop_swap_mask |= pair_mask
+                logger.warning(
+                    "Resolved transducer swap: dropping %d row(s) from '%s' at/after %s "
+                    "(replaced by '%s', manual visit delta=%s).",
+                    n_pair,
+                    row["older_file"],
+                    row["newer_start"],
+                    row["newer_file"],
+                    row["nearest_manual_delta"],
+                )
+        data = data.loc[~drop_swap_mask]
+
+    # 4. Warn on unresolved ambiguous / likely wrong-file overlaps
+    unresolved = overlaps[overlaps["likely_scenario"] != "transducer_swap"]
+    if not auto_resolve_swaps:
+        unresolved = overlaps
+
+    for _, row in unresolved.iterrows():
+        reason = (
+            "auto_resolve_swaps=False"
+            if row["likely_scenario"] == "transducer_swap"
+            else (
+                f"newer file start ({row['newer_start']}) did not match a manual visit "
+                f"within {manual_window}"
+                if not row["near_manual_visit"]
+                else "files share the same start timestamp"
+            )
+        )
+        logger.warning(
+            "Unresolved file overlap between '%s' (%s to %s) and '%s' (%s to %s) "
+            "[%d shared timestamp(s), nested=%s]: %s. "
+            "Review and pass the incorrect filename to `drop_files=[...]`.",
+            row["older_file"],
+            row["older_start"],
+            row["older_end"],
+            row["newer_file"],
+            row["newer_start"],
+            row["newer_end"],
+            row["overlap_timestamps"],
+            row["is_nested"],
+            reason,
+        )
+
+    total_dropped = initial_rows - len(data)
+    logger.info(
+        "remove_duplicate_transducers finished: dropped %d total row(s) (%d remaining).",
+        total_dropped,
+        len(data),
+    )
+    return data
+
+def deduplicate_transducer_data(
+    df: pd.DataFrame,
+    manual_dates: Optional[Union[pd.DatetimeIndex, pd.Series, Iterable]] = None,
+    drop_files: Optional[Iterable[str]] = None,
+    source_col: str = "filename",
+    manual_window: str = "2h",
+    round_freq: str = "min",
+    subset: Optional[Iterable[str]] = None,
+    keep: Literal["first", "last", False] = "first",
+    include_index: bool = True,
+    return_overlaps: bool = True,
+):
+    """Run exact-duplicate removal, overlap detection, and duplicate-file removal.
+
+    Args:
+        df: Input transducer DataFrame (typically with a DatetimeIndex).
+        manual_dates: Optional timestamps/dates of manual field visits.
+        drop_files: Optional filenames to explicitly drop in
+            ``remove_duplicate_transducers``.
+        source_col: Column containing the source logger filename.
+        manual_window: Window around manual visit dates for overlap matching.
+        round_freq: Rounding frequency used when comparing timestamps for overlaps.
+        subset: Optional column subset for ``drop_duplicates_with_index``.
+        keep: Duplicate retention strategy for ``drop_duplicates_with_index``.
+        include_index: Whether to include the index in exact-duplicate detection.
+        return_overlaps: If True, returns ``(clean_df, overlaps)``. Defaults to False.
+
+    Returns:
+        Cleaned DataFrame, or ``(clean_df, overlaps)`` if ``return_overlaps=True``.
+    """
+    clean_df = drop_duplicates_with_index(
+        df,
+        subset=subset,
+        keep=keep,
+        include_index=include_index,
+    )
+
+    overlaps = detect_transducer_overlaps(
+        clean_df,
+        source_col=source_col,
+        manual_dates=manual_dates,
+        manual_window=manual_window,
+        round_freq=round_freq,
+    )
+
+    clean_df = remove_duplicate_transducers(
+        clean_df,
+        overlaps,
+        source_col=source_col,
+        manual_dates=manual_dates,
+        drop_files=drop_files,
+    )
+
+    if return_overlaps:
+        return clean_df, overlaps
+    return clean_df
+#################################################################
+###   OLD FUNCTIONS
 
 def drop_by_value_and_daterange(df, start_date, end_date, drop_value, drop_type):
     """Drops records during a set date range that are either above or below a given drop_value
@@ -2902,126 +2892,85 @@ def drop_by_value_and_daterange(df, start_date, end_date, drop_value, drop_type)
         print('Drop type incorrect')
     return(df_clean)
 
-def linear_drift_correction(df: pd.DataFrame, 
-                            column: str, 
-                            start_date: pd.Timestamp, 
-                            end_date: pd.Timestamp,
-                            subtract: bool):
-    """
-    Correct a linear drift in a DataFrame column between two dates by calculating the offset
-    between the start date and the previous day, and the end date and the next day and then
-    correcting the value of the given column using a linear function.
-
-    Parameters:
-        df (pd.DataFrame): DataFrame with a DatetimeIndex.
-        column (str): Column name to apply the correction to; data must be numeric.
-        start_date (pd.Timestamp): Start of the affected section.
-        end_date (pd.Timestamp): End of the affected section (inclusive).
-
-    Returns:
-        pd.DataFrame: A new DataFrame with the correction applied to the specified column.
-    """
-    if column not in df.columns:
-        raise ValueError(f"Column '{column}' not found in DataFrame.")
-
-    # Copy to avoid modifying the original
-    corrected_df = df.copy()
-    ts = corrected_df[column]
-
-    # Ensure dates are in the index
-    if start_date not in ts.index or end_date not in ts.index:
-        raise ValueError("Start and end dates must be in the time series index.")
-    
-    try:
-        before_start = ts.index[ts.index.get_loc(start_date) - 1]
-        after_end = ts.index[ts.index.get_loc(end_date) + 1]
-    except IndexError:
-        raise IndexError("Start or end date is at the edge of the series; can't compare with neighbors.")
-
-    # Calculate offsets
-    offset_start = ts.loc[start_date] - ts.loc[before_start]
-    offset_end = ts.loc[end_date] - ts.loc[after_end]
-
-    # Create correction vector
-    affected_range = ts.loc[start_date:end_date]
-    n_points = len(affected_range)
-    correction = np.linspace(offset_start, offset_end, n_points)
-
-    # Apply correction
-    if subtract == True:
-        corrected_df.loc[start_date:end_date, column] -= correction
-    else:
-        corrected_df.loc[start_date:end_date, column] += correction
-
-    return corrected_df
-
-def drop_reading_after_pumping(manual_data, transducer_data, hours_to_drop, phrases=["pump", "plung"]):
-    '''
-    manual_data: should be data pulled from database with index set on reading date and notes field
-    transducer_data: should be data from combined transducers; does not need to be cleaned but index on timestamp
-    hours_to_drop: number of records after the pumping that should be dropped (2 would equal the two readings after pumping)
-    phrases: phrases to search for notes to identify pumping events
-    '''
-    pattern = "|".join(phrases)
-    pump_dates = list(manual_data.index[manual_data['notes'].str.contains(pattern, case=False, na=False)].round('h'))
-    if len(pump_dates)>0:
-        hours_to_drop = hours_to_drop
-        after_pump_dates = []
-        # Loop over each timestamp and create new timestamps for 1 to x hours later
-        for ts in pump_dates:
-            # Add 1 to x hours to the timestamp and append to the list
-            new_timestamps = [ts + pd.Timedelta(hours=i) for i in range(1, hours_to_drop + 1)]
-            after_pump_dates.extend([ts.round('h') for ts in new_timestamps])
-        new_transducer_data = transducer_data[~transducer_data.index.isin(after_pump_dates)]
-        logging.info(f"Dropping {len(transducer_data) - len(new_transducer_data)} records total due to pumping")
-        return(new_transducer_data)
-    else:
-        print("No pumping recorded")
-        return(transducer_data)
-
 def detect_sectional_offsets_indexed(
-    df1, df2, value_col1, value_col2,
-    freq='h', max_lag=24, window_size='7D'
+    df1,
+    df2,
+    value_col1,
+    value_col2,
+    freq="h",
+    max_lag=24,
+    window_size="7D",
+    min_coverage=0.7,
+    ffill_limit=None,
 ):
     """
-    Evaluates time offsets between two time series data frames ((datetime-indexed) in
-    rolling sections. Returns the best lag with the best offset for each time window.
+    Evaluates time offsets between two datetime-indexed time series DataFrames
+    in rolling sections. Returns the best lag and correlation for each window.
 
     Parameters:
-    - df1, df2: DataFrames with datetime index.
-    - value_col1: name of the column with numerical values to compare for df1
-    - value__col2: name of the column with numerical values to compare for df2
+    - df1, df2: DataFrames with DatetimeIndex.
+    - value_col1: name of the column with numerical values to compare for df1.
+    - value_col2: name of the column with numerical values to compare for df2.
     - freq: resampling frequency (e.g., 'h' for hourly).
     - max_lag: maximum lag (in units of freq) to test.
-    - window_size: time window for sectional comparison (e.g., '7D' or '12H').
+    - window_size: time window for sectional comparison (e.g., '7D' or '12h').
+    - min_coverage: minimum fraction (0 to 1) of non-null paired observations
+      required within a window to compute lags. Defaults to 0.7.
+    - ffill_limit: optional maximum number of consecutive missing steps to
+      forward-fill after resampling. Defaults to None (no forward-filling).
 
     Returns:
     - DataFrame with lag information per window.
     """
-
     # Resample both series to ensure regular intervals
-    s1 = df1[value_col1].resample(freq).mean()
-    s2 = df2[value_col2].resample(freq).mean()
+    s1 = pd.to_numeric(df1[value_col1], errors="coerce").resample(freq).mean()
+    s2 = pd.to_numeric(df2[value_col2], errors="coerce").resample(freq).mean()
 
     # Align both series to ensure same timestamps
-    s1, s2 = s1.align(s2, join='inner')
-    s1 = s1.ffill()
-    s2 = s2.ffill()
+    s1, s2 = s1.align(s2, join="inner")
+    if s1.empty:
+        return pd.DataFrame(columns=["window_start", "best_lag", "correlation"])
+
+    if ffill_limit is not None:
+        s1 = s1.ffill(limit=ffill_limit)
+        s2 = s2.ffill(limit=ffill_limit)
+
+    # Expected number of steps in a full window
+    window_td = pd.to_timedelta(window_size)
+    freq_td = pd.to_timedelta(pd.tseries.frequencies.to_offset(freq))
+    expected_points = max(1, int(round(window_td / freq_td)))
+    min_valid_points = max(max_lag * 2, int(np.ceil(expected_points * min_coverage)))
 
     # Create window start times
     window_starts = pd.date_range(s1.index.min(), s1.index.max(), freq=window_size)
     results = []
 
     for start in window_starts:
-        end = start + pd.to_timedelta(window_size)
+        end = start + window_td
         seg1 = s1[start:end]
         seg2 = s2[start:end]
 
         if len(seg1) < max_lag * 2 or len(seg2) < max_lag * 2:
-            continue  # Skip short or empty windows
+            continue
+
+        # Require sufficient paired non-null data in the window
+        valid_pairs = seg1.notna() & seg2.notna()
+        if valid_pairs.sum() < min_valid_points:
+            continue
+
+        # Skip flat/constant segments
+        if seg1.std() == 0 or seg2.std() == 0:
+            continue
 
         lags = np.arange(-max_lag, max_lag + 1)
-        correlations = [seg1.corr(seg2.shift(lag)) for lag in lags]
+        correlations = []
+        for lag in lags:
+            shifted = seg2.shift(lag)
+            pair_count = (seg1.notna() & shifted.notna()).sum()
+            if pair_count < max(3, int(min_valid_points * 0.5)):
+                correlations.append(np.nan)
+            else:
+                correlations.append(seg1.corr(shifted))
 
         if all(pd.isna(correlations)):
             continue
@@ -3030,14 +2979,12 @@ def detect_sectional_offsets_indexed(
         best_corr = np.nanmax(correlations)
 
         results.append({
-            'window_start': start,
-            'best_lag': best_lag,
-            'correlation': best_corr
+            "window_start": start,
+            "best_lag": best_lag,
+            "correlation": best_corr,
         })
 
-    result_df = pd.DataFrame(results)
-
-    return result_df
+    return pd.DataFrame(results, columns=["window_start", "best_lag", "correlation"])
 
 def plot_sectional_lags_plotly(corr_check, height=400):
     """
@@ -3074,132 +3021,3 @@ def plot_sectional_lags_plotly(corr_check, height=400):
     )
 
     fig.show()
-
-# from loader
-
-def jumpfix(
-    df: pd.DataFrame, meas: str, threshold: float = 0.005, return_jump: bool = False
-) -> Union[pd.DataFrame, Tuple[pd.DataFrame, pd.DataFrame]]:
-    """
-    Removes jumps or jolts in time series data where offset is lasting.
-
-    Args:
-        df: DataFrame to manipulate. Must have datetime index.
-        meas: Name of field with jolts to correct
-        threshold: Size of jolt to search for
-        return_jump: If True, returns tuple of (corrected_data, jumps)
-
-    Returns:
-        If return_jump is False:
-            DataFrame with corrected data
-        If return_jump is True:
-            Tuple of (corrected_DataFrame, jumps_DataFrame)
-
-    Example:
-        >>> dates = pd.date_range('2024-01-01', periods=5)
-        >>> df = pd.DataFrame({
-        ...     'level': [10, 10.1, 15.1, 15.2, 15.3]
-        ... }, index=dates)
-        >>> corrected = jumpfix(df, 'level', threshold=1)
-        >>> corrected['level'].tolist()
-        [10.0, 10.1, 10.1, 10.2, 10.3]
-
-    Notes:
-        - The function detects sudden changes (jumps) in the data that exceed
-          the threshold value
-        - Each jump is corrected by subtracting the cumulative jump amount
-          from all subsequent values
-        - The original time ordering is preserved
-        - NaN values are preserved in their original positions
-    """
-    # Input validation
-    if not isinstance(df, pd.DataFrame):
-        raise TypeError("Input must be a pandas DataFrame")
-
-    if meas not in df.columns:
-        raise ValueError(f"Column '{meas}' not found in DataFrame")
-
-    if not isinstance(df.index, pd.DatetimeIndex):
-        raise TypeError("DataFrame index must be DatetimeIndex")
-
-    # Create copy and ensure it's sorted
-    df_temp = df.copy(deep=True).sort_index()
-    df1 = df_temp[~df_temp.index.duplicated(keep='first')]
-    if df1.shape[0] != df_temp.shape[0]:
-        print(f'Dropped {df_temp.shape[0]-df1.shape[0]} records')
-
-
-    # Calculate differences between consecutive values
-    df1["delta"] = df1[meas].diff()
-
-    # Find jumps exceeding threshold
-    jump_mask = df1["delta"].abs() > threshold
-    jumps = df1[jump_mask].copy()
-
-    if len(jumps) == 0:
-        if return_jump:
-            return df1, pd.DataFrame()
-        return df1
-
-    # Calculate cumulative sum of jumps
-    jumps["cumul"] = jumps["delta"].cumsum()
-
-    # Initialize new values column
-    df1["newVal"] = df1[meas].copy()
-
-    # Apply corrections
-    for idx in range(len(jumps.index)):
-        jump_time = jumps.index[idx]
-        jump_amount = jumps["cumul"].iloc[
-            idx
-        ]  # Using iloc instead of [] for position access
-
-        # Create mask for all timestamps after the jump
-        mask = df1.index >= jump_time
-
-        # Apply correction
-        df1.loc[mask, "newVal"] = df1.loc[mask, meas] - jump_amount
-
-    # Update original measurement column
-    df1[meas] = df1["newVal"]
-
-    # Clean up temporary columns
-    df1 = df1.drop(columns=["delta", "newVal"])
-
-    if return_jump:
-        # Clean up jumps DataFrame
-        jumps = jumps.drop(columns=["newVal"])
-        jumps = jumps.rename(columns={"delta": "jump_size"})
-        return df1, jumps
-
-    return df1
-
-def detect_jumps(
-        df: pd.DataFrame, meas : str = 'Level', threshold: float = 0.1) -> pd.DataFrame:
-    """
-    Detect jumps in time series data without applying corrections.
-
-    Args:
-        df: DataFrame with time series data
-        meas: Name of measurement column
-        threshold: Size of jump to detect
-
-    Returns:
-        DataFrame containing only the detected jumps with their properties
-    """
-    if not isinstance(df, pd.DataFrame):
-        raise TypeError("Input must be a pandas DataFrame")
-
-    if meas not in df.columns:
-        raise ValueError(f"Column '{meas}' not found in DataFrame")
-
-    # Calculate differences
-    diffs = df[meas].diff()
-
-    # Find jumps
-    jumps = df[abs(diffs) > threshold].copy()
-    jumps["jump_size"] = diffs[abs(diffs) > threshold]
-    jumps["cumulative_effect"] = jumps["jump_size"].cumsum()
-    jumps = jumps[[meas, 'jump_size', 'cumulative_effect']]
-
-    return jumps
