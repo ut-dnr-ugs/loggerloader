@@ -58,6 +58,37 @@ DEFAULT_RANGE_BOUNDS: Dict[str, Dict[str, Tuple[Optional[float], Optional[float]
     }
 }
 
+DEFAULT_FLATLINE_DURATIONS: Dict[str, Dict[str, Optional[str]]] = {
+    "level": {
+        "warn": "10h",
+        "reject": "15h",
+    },
+    "measuredlevel": {
+        "warn": "6h",
+        "reject": "12h",
+    },
+    "temperature": {
+        "warn": "20h",
+        "reject": "30d",
+    },
+    "temp": {
+        "warn": "20h",
+        "reject": "30d",
+    },
+    "specific_conductivity": {
+        "warn": "30h",
+        "reject": "60h",
+    },
+    "spcond": {
+        "warn": "30h",
+        "reject": "60h",
+    },
+    "conductivity": {
+        "warn": "30h",
+        "reject": "60h",
+    },
+}
+
 #################################################################
 ### NEW FUNCTIONS
 #################################################################
@@ -295,14 +326,8 @@ def plot_qc_review(
         if status_col in data.columns
         else np.zeros(len(data), dtype=bool)
     )
-    has_comment = (
-        (data[comment_col].notna() & (data[comment_col].astype(str).str.strip() != ""))
-        .fillna(False)
-        .to_numpy()
-        if comment_col in data.columns
-        else np.zeros(len(data), dtype=bool)
-    )
-    is_flagged_accepted = (~is_rejected) & (has_flag_status | has_comment)
+
+    is_flagged_accepted = has_flag_status
 
     accepted_series = data[value_col].where(~is_rejected, np.nan)
     rejected_df = data.loc[is_rejected]
@@ -485,111 +510,6 @@ def plot_qc_review(
 
     return fig
 
-def revert_qc_flags(
-    df: pd.DataFrame,
-    summary_df: pd.DataFrame,
-    segment_ids: Union[int, Iterable[int]],
-    value_col: str = "Level",
-    target_status: str = "Accepted",
-    comment: Optional[str] = None,
-) -> pd.DataFrame:
-    """
-    Revert or downgrade selected QA/QC flag episodes by `segment_id`.
-
-    - Always restores `{var_name}_raw` into `value_col` so previously rejected
-      (`NaN`) values become active again.
-    - When `target_status == "Accepted"`: sets `{var_name}_result_status` to
-      `"Accepted"` and clears `{var_name}_result_comment` to `pd.NA` (unless a
-      custom `comment` is explicitly passed).
-    - When `target_status == "Accepted with Flags"`: sets `{var_name}_result_status`
-      to `"Accepted with Flags"` and preserves the original comment (appending
-      `comment` if provided, or `"reinstated after review"` by default).
-    """
-    if not isinstance(df.index, pd.DatetimeIndex):
-        raise TypeError("Input `df` must have a pd.DatetimeIndex.")
-
-    allowed_targets = {"Accepted", "Accepted with Flags"}
-    if target_status not in allowed_targets:
-        raise ValueError(
-            f"`target_status` must be one of {sorted(allowed_targets)}, got {target_status!r}."
-        )
-
-    var_name = value_col.strip().lower()
-    raw_col = f"{var_name}_raw"
-    status_col = f"{var_name}_result_status"
-    comment_col = f"{var_name}_result_comment"
-
-    for col in (value_col, raw_col, status_col, comment_col):
-        if col not in df.columns:
-            raise KeyError(f"Required column '{col}' not found in `df`.")
-
-    if summary_df is None or summary_df.empty:
-        logger.warning("Empty `summary_df` provided; no flags reverted.")
-        return df.copy()
-
-    required_summary_cols = {"segment_id", "start", "end"}
-    if not required_summary_cols.issubset(summary_df.columns):
-        raise KeyError(
-            f"`summary_df` must contain columns {sorted(required_summary_cols)}."
-        )
-
-    ids_to_revert = (
-        [int(segment_ids)]
-        if isinstance(segment_ids, (int, np.integer))
-        else [int(i) for i in segment_ids]
-    )
-    matched = summary_df[summary_df["segment_id"].isin(ids_to_revert)]
-
-    missing_ids = set(ids_to_revert) - set(matched["segment_id"].dropna().astype(int))
-    if missing_ids:
-        logger.warning("segment_id(s) %s not found in `summary_df`.", sorted(missing_ids))
-
-    if matched.empty:
-        return df.copy()
-
-    data = df.copy()
-    revert_mask = pd.Series(False, index=data.index)
-
-    for _, row in matched.iterrows():
-        ep_mask = (data.index >= row["start"]) & (data.index <= row["end"])
-        if "status" in matched.columns and pd.notna(row["status"]):
-            ep_mask &= data[status_col] == row["status"]
-        if "comment" in matched.columns:
-            if pd.isna(row["comment"]) or str(row["comment"]) == "":
-                ep_mask &= data[comment_col].isna() | (data[comment_col].astype(str) == "")
-            else:
-                ep_mask &= data[comment_col].astype(str) == str(row["comment"])
-        revert_mask |= ep_mask
-
-    n_reverted = int(revert_mask.sum())
-    if n_reverted == 0:
-        logger.warning("Matched 0 rows in `df` for segment_id(s) %s.", ids_to_revert)
-        return data
-
-    # Restore raw measurements into value_col for both target statuses
-    data.loc[revert_mask, value_col] = data.loc[revert_mask, raw_col]
-    data.loc[revert_mask, status_col] = target_status
-
-    if target_status == "Accepted":
-        data.loc[revert_mask, comment_col] = comment if comment is not None else pd.NA
-    else:
-        note = comment if comment is not None else "reinstated after review"
-        existing = data.loc[revert_mask, comment_col]
-        data.loc[revert_mask, comment_col] = np.where(
-            existing.isna() | (existing.astype(str).str.strip() == ""),
-            note,
-            existing.astype(str) + "; " + note,
-        )
-
-    logger.info(
-        "Updated %d '%s' row(s) across segment_id(s) %s -> '%s'.",
-        n_reverted,
-        value_col,
-        ids_to_revert,
-        target_status,
-    )
-    return data
-
 def _apply_qc_flag(
     df: pd.DataFrame,
     mask: pd.Series,
@@ -637,6 +557,177 @@ def _apply_qc_flag(
 
     return df
 
+def _match_summary_segments(
+    df: pd.DataFrame,
+    summary_df: pd.DataFrame,
+    segment_ids: Union[int, Iterable[int]],
+    value_col: str,
+) -> tuple[pd.Series, list[int]]:
+    """Build a boolean mask in `df` matching `segment_ids` from `summary_df`."""
+    if not isinstance(df.index, pd.DatetimeIndex):
+        raise TypeError("Input `df` must have a pd.DatetimeIndex.")
+
+    var_name = value_col.strip().lower()
+    raw_col = f"{var_name}_raw"
+    status_col = f"{var_name}_result_status"
+    comment_col = f"{var_name}_result_comment"
+
+    for col in (value_col, raw_col, status_col, comment_col):
+        if col not in df.columns:
+            raise KeyError(f"Required column '{col}' not found in `df`.")
+
+    ids = (
+        [int(segment_ids)]
+        if isinstance(segment_ids, (int, np.integer))
+        else [int(i) for i in segment_ids]
+    )
+
+    if summary_df is None or summary_df.empty:
+        logger.warning("Empty `summary_df` provided; no rows matched.")
+        return pd.Series(False, index=df.index), ids
+
+    required_summary_cols = {"segment_id", "start", "end"}
+    if not required_summary_cols.issubset(summary_df.columns):
+        raise KeyError(
+            f"`summary_df` must contain columns {sorted(required_summary_cols)}."
+        )
+
+    matched = summary_df[summary_df["segment_id"].isin(ids)]
+    missing_ids = set(ids) - set(matched["segment_id"].dropna().astype(int))
+    if missing_ids:
+        logger.warning("segment_id(s) %s not found in `summary_df`.", sorted(missing_ids))
+
+    mask = pd.Series(False, index=df.index)
+    for _, row in matched.iterrows():
+        ep_mask = (df.index >= row["start"]) & (df.index <= row["end"])
+        if "status" in matched.columns and pd.notna(row["status"]):
+            ep_mask &= df[status_col] == row["status"]
+        if "comment" in matched.columns:
+            if pd.isna(row["comment"]) or str(row["comment"]) == "":
+                ep_mask &= df[comment_col].isna() | (df[comment_col].astype(str) == "")
+            else:
+                ep_mask &= df[comment_col].astype(str) == str(row["comment"])
+        mask |= ep_mask
+
+    return mask, ids
+
+def _append_comment(series: pd.Series, note: str) -> pd.Series:
+    """Append `note` to existing comments without overwriting them."""
+    return pd.Series(
+        np.where(
+            series.isna() | (series.astype(str).str.strip() == ""),
+            note,
+            series.astype(str) + "; " + note,
+        ),
+        index=series.index,
+    )
+
+def revert_to_raw(
+    df: pd.DataFrame,
+    summary_df: pd.DataFrame,
+    segment_ids: Union[int, Iterable[int]],
+    value_col: str = "Level",
+    target_status: str = "Accepted",
+    comment: Optional[str] = None,
+) -> pd.DataFrame:
+    """Restore `{var_name}_raw` into `value_col` for selected `segment_id`s.
+
+    Always preserves existing comments and appends `"reverted"` (plus `comment`
+    if provided). Use this to undo an automated repair or reinstate raw values.
+    """
+    allowed_targets = {"Accepted", "Accepted with Flags"}
+    if target_status not in allowed_targets:
+        raise ValueError(
+            f"`target_status` must be one of {sorted(allowed_targets)}, got {target_status!r}."
+        )
+
+    mask, ids = _match_summary_segments(df, summary_df, segment_ids, value_col)
+    data = df.copy()
+    n_rows = int(mask.sum())
+    if n_rows == 0:
+        logger.warning("Matched 0 rows in `df` for segment_id(s) %s.", ids)
+        return data
+
+    var_name = value_col.strip().lower()
+    raw_col = f"{var_name}_raw"
+    status_col = f"{var_name}_result_status"
+    comment_col = f"{var_name}_result_comment"
+
+    data.loc[mask, value_col] = data.loc[mask, raw_col]
+    data.loc[mask, status_col] = target_status
+
+    note = f"reverted ({comment})" if comment else "reverted"
+    data.loc[mask, comment_col] = _append_comment(data.loc[mask, comment_col], note)
+
+    segment_id_col = f"{var_name}_segment_id"
+    if segment_id_col in data.columns:
+        data = data.drop(columns=[segment_id_col])
+
+    logger.info(
+        "Reverted %d '%s' row(s) across segment_id(s) %s to raw -> '%s'.",
+        n_rows,
+        value_col,
+        ids,
+        target_status,
+    )
+    return data
+
+def update_qc_status(
+    df: pd.DataFrame,
+    summary_df: pd.DataFrame,
+    segment_ids: Union[int, Iterable[int]],
+    target_status: str,
+    value_col: str = "Level",
+    comment: Optional[str] = None,
+) -> pd.DataFrame:
+    """Update `{var_name}_result_status` for selected `segment_id`s while preserving comments.
+
+    - Keeps current `value_col` values (so automated repairs stay intact).
+    - Moving out of `"Rejected"` restores `{var_name}_raw` so values are not left as `NaN`.
+    - Moving into `"Rejected"` masks `value_col` to `np.nan`.
+    """
+    allowed_targets = {"Accepted", "Accepted with Flags", "Rejected"}
+    if target_status not in allowed_targets:
+        raise ValueError(
+            f"`target_status` must be one of {sorted(allowed_targets)}, got {target_status!r}."
+        )
+
+    mask, ids = _match_summary_segments(df, summary_df, segment_ids, value_col)
+    data = df.copy()
+    n_rows = int(mask.sum())
+    if n_rows == 0:
+        logger.warning("Matched 0 rows in `df` for segment_id(s) %s.", ids)
+        return data
+
+    var_name = value_col.strip().lower()
+    raw_col = f"{var_name}_raw"
+    status_col = f"{var_name}_result_status"
+    comment_col = f"{var_name}_result_comment"
+
+    if target_status == "Rejected":
+        data.loc[mask, value_col] = np.nan
+    else:
+        was_rejected = mask & (data[status_col] == "Rejected")
+        if was_rejected.any():
+            data.loc[was_rejected, value_col] = data.loc[was_rejected, raw_col]
+
+    data.loc[mask, status_col] = target_status
+    if comment is not None:
+        data.loc[mask, comment_col] = _append_comment(data.loc[mask, comment_col], comment)
+
+    segment_id_col = f"{var_name}_segment_id"
+    if segment_id_col in data.columns:
+        data = data.drop(columns=[segment_id_col])
+
+    logger.info(
+        "Updated %d '%s' row(s) across segment_id(s) %s -> '%s'.",
+        n_rows,
+        value_col,
+        ids,
+        target_status,
+    )
+    return data
+
 #### QAQC Functions
 
 def flag_missing_baro_dates(
@@ -646,23 +737,24 @@ def flag_missing_baro_dates(
     baro_col: str = "measuredlevel",
     max_baro_gap: Optional[str] = "2h",
 ) -> pd.DataFrame:
-    """Reject transducer rows that have no matching barometric reading within `max_baro_gap`.
+    """Flag transducer rows that have no matching barometric reading within `max_baro_gap`.
 
     Uses standardized `loggerloader` QA/QC flagging (`_apply_qc_flag`): rows
-    without barometric coverage are marked ``"Rejected"`` with comment
-    ``"missing barometric data"`` and set to ``NaN`` in ``level_col`` while
-    preserving ``{var_name}_raw``.
+    without barometric coverage are marked ``"Accepted with Flags"`` with comment
+    ``"missing barometric data"``.
 
     Args:
         df: Transducer DataFrame with a ``pd.DatetimeIndex``.
         baro_df: Barometric DataFrame with a ``pd.DatetimeIndex``. If ``None``
-            or empty, all valid rows in ``level_col`` are rejected.
+            or empty, all valid rows in ``level_col`` are flagged.
         level_col: Water level column name in ``df``. Defaults to ``"Level"``.
         baro_col: Barometric pressure/level column name in ``baro_df``.
-            Defaults to ``"barolevel"``.
+            Defaults to ``"measuredlevel"``.
         max_baro_gap: Maximum allowed time difference to count as a match
-            (e.g., ``"30min"``, ``"1h"``, ``"2h"``). If ``None``, any barometric
-            timestamp within the baro record bounds is accepted. Defaults to ``"2h"``.
+            (e.g., ``"30min"``, ``"1h"``, ``"2h"``), applied to both internal
+            gaps and record edges. If ``None``, internal gaps are allowed but
+            points outside the barometric record bounds are still flagged so
+            edge points cannot match indefinitely. Defaults to ``"2h"``.
 
     Returns:
         Sorted copy of ``df`` with standardized QA/QC status and comment flags
@@ -718,10 +810,17 @@ def flag_missing_baro_dates(
     nearest_idx = baro_series.index.get_indexer(
         data.index, method="nearest", tolerance=tolerance
     )
-    in_bounds = (data.index >= baro_series.index.min()) & (
-        data.index <= baro_series.index.max()
-    )
-    has_baro_mask = pd.Series(in_bounds & (nearest_idx != -1), index=data.index)
+
+    if tolerance is not None:
+        # `tolerance` already bounds both internal gaps and record edges.
+        has_baro_mask = pd.Series(nearest_idx != -1, index=data.index)
+    else:
+        # Without a tolerance, enforce record bounds so edge points can't match indefinitely.
+        in_bounds = (data.index >= baro_series.index.min()) & (
+            data.index <= baro_series.index.max()
+        )
+        has_baro_mask = pd.Series(in_bounds & (nearest_idx != -1), index=data.index)
+
     missing_baro_mask = valid_level_mask & (~has_baro_mask)
 
     if missing_baro_mask.any():
@@ -912,17 +1011,24 @@ def detect_transducer_flatlines(
     df: pd.DataFrame,
     value_col: str,
     tolerance: float = 0.0,
-    min_duration: str = "12h",
+    warn_min_duration: Optional[str] = None,
+    reject_min_duration: Optional[str] = None,
     min_consecutive: Optional[int] = None,
     max_gap: str = "2h",
 ) -> pd.DataFrame:
-    """Detect and flag stuck or flatlined intervals in continuous transducer data.
+    """Detect and flag suspect (Accepted with Flags) and gross (Rejected) flatlines.
 
     Identifies contiguous runs of non-null observations (broken across missing
     values or time gaps exceeding ``max_gap``) whose total value spread stays
-    within ``tolerance``. Runs meeting ``min_duration`` (and ``min_consecutive``,
-    if provided) are flagged in ``{var_name}_result_status`` as ``'Rejected'``
-    with comment ``'flatline'`` while leaving original measurements intact.
+    within ``tolerance``. Evaluates each run against two optional duration thresholds:
+      1. ``reject_min_duration`` (Gross / Fail): Sets ``{var_name}_result_status = 'Rejected'``,
+         masks ``value_col`` to ``np.nan`` (preserving ``{var_name}_raw``), and records
+         a flatline comment in ``{var_name}_result_comment``.
+      2. ``warn_min_duration`` (Suspect): Sets ``{var_name}_result_status = 'Accepted with Flags'``
+         and leaves original values intact for runs not already rejected.
+
+    If both ``warn_min_duration`` and ``reject_min_duration`` are ``None``,
+    per-variable defaults are looked up from ``DEFAULT_FLATLINE_DURATIONS``.
 
     Args:
         df: Input time-series DataFrame indexed by a ``pd.DatetimeIndex``.
@@ -931,21 +1037,25 @@ def detect_transducer_flatlines(
             run. Use ``0.0`` for exact repeated readings or a small positive
             value (e.g., ``0.001``) to capture stuck sensors with bit-level noise.
             Defaults to ``0.0``.
-        min_duration: Minimum elapsed time between the first and last point of a
-            run required to flag it as a flatline. Defaults to ``'24h'``.
+        warn_min_duration: Minimum elapsed time to flag as ``'Accepted with Flags'``
+            (e.g., ``'12h'``). Pass ``None`` to disable warning flags when
+            ``reject_min_duration`` is provided. Defaults to ``None``.
+        reject_min_duration: Minimum elapsed time to flag as ``'Rejected'``
+            (e.g., ``'48h'``). Pass ``None`` to disable rejection when
+            ``warn_min_duration`` is provided. Defaults to ``None``.
         min_consecutive: Optional minimum number of consecutive observations
-            required in addition to ``min_duration``. Defaults to ``None``.
+            required in addition to the duration threshold. Defaults to ``None``.
         max_gap: Maximum time step allowed between consecutive points before
             splitting a run across a data gap. Defaults to ``'2h'``.
 
     Returns:
-        Sorted copy of ``df`` with original values intact and populated
-        ``{var_name}_result_status`` and ``{var_name}_result_comment`` columns.
+        Sorted copy of ``df`` with standardized QA/QC status and comment columns.
 
     Raises:
         TypeError: If ``df.index`` is not a ``pd.DatetimeIndex``.
         KeyError: If ``value_col`` is missing from ``df``.
-        ValueError: If ``tolerance`` is negative.
+        ValueError: If ``tolerance`` is negative, no defaults exist when both
+            thresholds are ``None``, or ``warn_min_duration > reject_min_duration``.
     """
     if not isinstance(df.index, pd.DatetimeIndex):
         raise TypeError("Input `df` must have a pd.DatetimeIndex.")
@@ -956,22 +1066,62 @@ def detect_transducer_flatlines(
 
     data = df.copy().sort_index()
     var_name = value_col.strip().lower()
-    series = pd.to_numeric(data[value_col], errors="coerce")
+    raw_col = f"{var_name}_raw"
 
-    flatline_mask = pd.Series(False, index=data.index)
+    # Ensure raw backup and standardized tracking columns exist without overwriting existing _raw
+    if raw_col not in data.columns:
+        data = init_qc_columns(data, value_col)
+
+    if warn_min_duration is None and reject_min_duration is None:
+        defaults = DEFAULT_FLATLINE_DURATIONS.get(var_name)
+        if defaults is None:
+            raise ValueError(
+                f"No default flatline durations found for '{var_name}'. "
+                f"Available defaults: {list(DEFAULT_FLATLINE_DURATIONS.keys())}. "
+                "Please provide explicit `warn_min_duration` and/or `reject_min_duration`."
+            )
+        warn_min_duration = defaults.get("warn")
+        reject_min_duration = defaults.get("reject")
+        logger.info(
+            "Using default flatline durations for '%s' (warn=%s, reject=%s).",
+            var_name,
+            warn_min_duration,
+            reject_min_duration,
+        )
+
+    if warn_min_duration is None and reject_min_duration is None:
+        raise ValueError(
+            f"Default flatline durations for '{var_name}' have both 'warn' and 'reject' set to None. "
+            "Please provide at least one threshold."
+        )
+
+    warn_dur_td = (
+        pd.to_timedelta(warn_min_duration) if warn_min_duration is not None else None
+    )
+    reject_dur_td = (
+        pd.to_timedelta(reject_min_duration) if reject_min_duration is not None else None
+    )
+
+    if (
+        warn_dur_td is not None
+        and reject_dur_td is not None
+        and warn_dur_td > reject_dur_td
+    ):
+        raise ValueError(
+            f"`warn_min_duration` ({warn_min_duration}) > `reject_min_duration` ({reject_min_duration})."
+        )
+
+    series = pd.to_numeric(data[value_col], errors="coerce")
+    reject_mask = pd.Series(False, index=data.index)
+    warn_mask = pd.Series(False, index=data.index)
 
     valid_mask = series.notna()
     if not valid_mask.any():
-        return _apply_qc_flag(
-            data,
-            mask=flatline_mask,
-            var_name=var_name,
-            status="Rejected",
-            comment="flatline",
-        )
+        logger.info("No non-null values in '%s'; skipping flatline check.", value_col)
+        return data
 
     max_gap_td = pd.to_timedelta(max_gap)
-    min_dur_td = pd.to_timedelta(min_duration)
+    min_check_td = min(d for d in (warn_dur_td, reject_dur_td) if d is not None)
 
     valid_series = series.loc[valid_mask]
     vals = valid_series.to_numpy(dtype=float)
@@ -980,15 +1130,15 @@ def detect_transducer_flatlines(
     # Pre-split into gap-free blocks so runs never bridge NaNs or gaps > max_gap
     time_diffs = times.to_series().diff()
     gap_breaks = (time_diffs > max_gap_td).to_numpy()
-    # Also break whenever an intervening NaN occurred in the original index
     orig_positions = np.flatnonzero(valid_mask.to_numpy())
     index_jumps = np.diff(orig_positions, prepend=orig_positions[0]) > 1
     block_ids = np.cumsum(gap_breaks | index_jumps)
 
-    flagged_valid = np.zeros(len(vals), dtype=bool)
-    episodes_found = 0
+    reject_valid = np.zeros(len(vals), dtype=bool)
+    warn_valid = np.zeros(len(vals), dtype=bool)
+    reject_episodes = 0
+    warn_episodes = 0
 
-    # Partition each gap-free block into maximal bounded-range runs (max - min <= tolerance)
     block_starts = np.flatnonzero(np.r_[True, block_ids[1:] != block_ids[:-1]])
     block_ends = np.r_[block_starts[1:], len(vals)]
 
@@ -1010,47 +1160,65 @@ def detect_transducer_flatlines(
 
             run_len = j - i
             run_dur = times[j - 1] - times[i]
-            meets_dur = run_dur >= min_dur_td
             meets_count = (
                 True if min_consecutive is None else (run_len >= min_consecutive)
             )
 
-            if run_len >= 2 and meets_dur and meets_count:
-                flagged_valid[i:j] = True
-                episodes_found += 1
+            if run_len >= 2 and meets_count and run_dur >= min_check_td:
+                if reject_dur_td is not None and run_dur >= reject_dur_td:
+                    reject_valid[i:j] = True
+                    reject_episodes += 1
+                elif warn_dur_td is not None and run_dur >= warn_dur_td:
+                    warn_valid[i:j] = True
+                    warn_episodes += 1
                 i = j
             else:
-                # Advance past the first element that violated the tolerance bound
                 i += 1
 
-    flatline_mask.iloc[orig_positions] = flagged_valid
-    total_flagged = int(flatline_mask.sum())
+    reject_mask.iloc[orig_positions] = reject_valid
+    warn_mask.iloc[orig_positions] = warn_valid & ~reject_valid
 
-    if total_flagged == 0:
-        logger.info(
-            "No flatline episodes detected in '%s' (tolerance=%s, min_duration='%s').",
+    if reject_mask.any():
+        data = _apply_qc_flag(
+            data,
+            mask=reject_mask,
+            var_name=var_name,
+            status="Rejected",
+            comment=f"flatline (>= {reject_min_duration})",
+            value_col=value_col,
+        )
+
+    if warn_mask.any():
+        data = _apply_qc_flag(
+            data,
+            mask=warn_mask,
+            var_name=var_name,
+            status="Accepted with Flags",
+            comment=f"suspect flatline (>= {warn_min_duration})",
+            value_col=value_col,
+        )
+
+    if reject_mask.any() or warn_mask.any():
+        logger.warning(
+            "Flatline check on '%s': %d episode(s) (%d rows) flagged 'Rejected', "
+            "%d episode(s) (%d rows) flagged 'Accepted with Flags'.",
             value_col,
-            tolerance,
-            min_duration,
+            reject_episodes,
+            int(reject_mask.sum()),
+            warn_episodes,
+            int(warn_mask.sum()),
         )
     else:
-        logger.warning(
-            "Detected %d flatline episode(s) (%d rows) in '%s' "
-            "(tolerance=%s, min_duration='%s'); flagging as 'Rejected'.",
-            episodes_found,
-            total_flagged,
+        logger.info(
+            "No flatline episodes detected in '%s' "
+            "(tolerance=%s, warn_min_duration=%s, reject_min_duration=%s).",
             value_col,
             tolerance,
-            min_duration,
+            warn_min_duration,
+            reject_min_duration,
         )
 
-    return _apply_qc_flag(
-        data,
-        mask=flatline_mask,
-        var_name=var_name,
-        status="Rejected",
-        comment="flatline",
-    )
+    return data
 
 def detect_out_of_range(
     df: pd.DataFrame,
@@ -1321,10 +1489,7 @@ def detect_transducer_offsets(
         post_dur_end_idx = int(times.searchsorted(post_dur_end_ts, side="right"))
 
         # Guard against gaps inside the window reducing the actual elapsed span
-        if (
-            pre_dur_start_idx >= idx
-            or post_dur_end_idx <= idx
-        ):
+        if pre_dur_start_idx >= idx or post_dur_end_idx <= idx:
             logger.debug(
                 "Actual pre/post span around %s is shorter than min_duration='%s'; skipped.",
                 ts,
@@ -1334,49 +1499,6 @@ def detect_transducer_offsets(
 
         long_pre_vals = vals[pre_dur_start_idx:idx]
         long_post_vals = vals[idx:post_dur_end_idx]
-
-        local_pre_vals = vals[max(pre_dur_start_idx, idx - window) : idx]
-        local_post_vals = vals[idx : min(post_dur_end_idx, idx + window)]
-        tail_post_vals = vals[max(idx, post_dur_end_idx - window) : post_dur_end_idx]
-
-        if (
-            len(long_pre_vals) == 0
-            or len(long_post_vals) == 0
-            or len(local_pre_vals) == 0
-            or len(local_post_vals) == 0
-            or len(tail_post_vals) == 0
-        ):
-            continue
-
-        long_pre_med = float(np.median(long_pre_vals))
-        long_post_med = float(np.median(long_post_vals))
-        local_pre_med = float(np.median(local_pre_vals))
-        local_post_med = float(np.median(local_post_vals))
-        tail_post_med = float(np.median(tail_post_vals))
-
-        local_step = local_post_med - local_pre_med
-        long_step = long_post_med - long_pre_med
-        tail_step = tail_post_med - long_pre_med
-
-        if (
-            abs(local_step) <= jumptol
-            or abs(long_step) <= jumptol
-            or abs(tail_step) <= jumptol
-            or np.sign(local_step) != np.sign(long_step)
-            or np.sign(local_step) != np.sign(tail_step)
-        ):
-            logger.debug(
-                "Rejected non-persistent shift at %s (local=%.4f, long=%.4f, tail=%.4f).",
-                ts,
-                local_step,
-                long_step,
-                tail_step,
-            )
-            continue
-
-        long_pre_vals = vals[pre_dur_start_idx:idx]
-        long_post_vals = vals[idx:post_dur_end_idx]
-
         head_pre_vals = vals[pre_dur_start_idx : min(idx, pre_dur_start_idx + window)]
         local_pre_vals = vals[max(pre_dur_start_idx, idx - window) : idx]
         local_post_vals = vals[idx : min(post_dur_end_idx, idx + window)]
@@ -1492,16 +1614,15 @@ def detect_transducer_offsets(
         value_col=value_col,
     )
 
-def fix_transducer_plateaus(
+def detect_transducer_plateaus(
     df: pd.DataFrame,
     value_col: str,
-    jumptol: float = 0.2,
-    min_duration: str = "2h",
-    max_duration: str = "14D",
+    jumptol: float = 0.5,
+    min_duration: str = "6h",
+    max_duration: str = "29d",
     window: int = 5,
     transition_samples: int = 1,
     method: str = "linear_drift",
-    inplace_col: bool = True,
     max_gap: str = "6h",
 ) -> pd.DataFrame:
     """Detect and repair bounded step-up / step-down plateau anomalies.
@@ -1519,13 +1640,13 @@ def fix_transducer_plateaus(
         df: Input time-series DataFrame indexed by a ``pd.DatetimeIndex``.
         value_col: Column name containing the sensor measurement.
         jumptol: Minimum step magnitude (in ``value_col`` units) required at
-            both the entry edge and exit edge of the plateau. Defaults to ``0.2``.
+            both the entry edge and exit edge of the plateau. Defaults to ``0.5``.
         min_duration: Minimum elapsed duration between the entry and exit edges
             (separates multi-point plateaus from single-point spikes).
-            Defaults to ``'2h'``.
+            Defaults to ``'6h'``.
         max_duration: Maximum elapsed duration between the entry and exit edges
             to classify as a temporary plateau rather than a permanent offset.
-            Defaults to ``'14D'``.
+            Defaults to ``'29d'``.
         window: Number of non-null readings immediately before and after the
             plateau used to compute local baseline medians. Defaults to ``5``.
         transition_samples: Maximum number of consecutive samples allowed for
@@ -1536,12 +1657,6 @@ def fix_transducer_plateaus(
               Defaults to ``'linear_drift'``.
             - ``'nan'``: Replace plateau readings with ``NaN`` (status set to
               ``'Rejected'``).
-            - ``'flag_only'``: Leave values untouched and only flag the
-              interval as ``'Rejected'``.
-        inplace_col: If ``True``, overwrites ``value_col`` in the returned copy
-            with the repaired series. If ``False``, leaves ``value_col`` intact
-            and writes repaired values to ``{var_name}_plateau_fixed``.
-            Defaults to ``True``.
         max_gap: Maximum elapsed time allowed between consecutive points across
             the entry or exit step transitions. Defaults to ``'6h'``.
 
@@ -1559,8 +1674,8 @@ def fix_transducer_plateaus(
         raise ValueError("`window` must be at least 1.")
     if transition_samples < 1:
         raise ValueError("`transition_samples` must be at least 1.")
-    if method not in {"linear_drift", "nan", "flag_only"}:
-        raise ValueError("`method` must be one of {'linear_drift', 'nan', 'flag_only'}.")
+    if method not in {"linear_drift", "nan"}:
+        raise ValueError("`method` must be one of {'linear_drift', 'nan'}.")
 
     min_dur_td = pd.to_timedelta(min_duration)
     max_dur_td = pd.to_timedelta(max_duration)
@@ -1570,9 +1685,8 @@ def fix_transducer_plateaus(
     data = df.copy().sort_index()
     var_name = value_col.strip().lower()
     series = pd.to_numeric(data[value_col], errors="coerce").astype(float)
+    data[value_col] = series.copy()
 
-    target_col = value_col if inplace_col else f"{var_name}_plateau_fixed"
-    data[target_col] = series.copy()
     plateau_mask = pd.Series(False, index=data.index)
 
     valid_mask = series.notna()
@@ -1705,24 +1819,12 @@ def fix_transducer_plateaus(
         for ep_start, ep_end in detected_ranges:
             data = correct_linear_drift(
                 data,
-                value_col=target_col,
+                value_col=value_col,
                 start_date=ep_start,
                 end_date=ep_end,
                 window=window,
-                inplace_col=True,
                 comment="plateau",
             )
-            # Ensure flag columns map to `var_name` if `inplace_col=False`
-            if not inplace_col:
-                ep_mask = (data.index >= ep_start) & (data.index <= ep_end)
-                data = _apply_qc_flag(
-                    data,
-                    mask=ep_mask,
-                    var_name=var_name,
-                    status="Accepted with Flags",
-                    comment="plateau",
-                    value_col=value_col,
-                )
         logger.warning(
             "Processed %d plateau episode(s) (%d rows) in '%s' using method='linear_drift'.",
             len(detected_ranges),
@@ -1745,7 +1847,110 @@ def fix_transducer_plateaus(
         status="Rejected",
         comment="plateau",
         value_col=value_col,
-        set_rejected_nan=(method == "nan"),
+    )
+
+def correct_linear_drift(
+    df: pd.DataFrame,
+    value_col: str,
+    start_date: Union[str, pd.Timestamp],
+    end_date: Union[str, pd.Timestamp],
+    window: int = 5,
+    comment: str = "linear drift correction",
+) -> pd.DataFrame:
+    """Apply a linear ramp correction across a user-specified date range.
+
+    Calculates the step offset between the start of ``[start_date, end_date]``
+    and the immediately preceding baseline (median of up to ``window`` valid
+    readings before ``start_date``), and between the end of the interval and the
+    immediately following baseline (median of up to ``window`` valid readings
+    after ``end_date``). Subtracts ``np.linspace(offset_start, offset_end, n)``
+    across the inclusive interval so internal fluctuations are preserved, and
+    flags the corrected rows as ``'Accepted with Flags'``.
+
+    Args:
+        df: Input time-series DataFrame indexed by a ``pd.DatetimeIndex``.
+        value_col: Column name containing the sensor measurement.
+        start_date: Start timestamp/date of the affected section (inclusive).
+        end_date: End timestamp/date of the affected section (inclusive).
+        window: Number of non-null readings immediately before ``start_date``
+            and after ``end_date`` used to compute the surrounding baselines.
+            Use ``window=1`` for exact single-neighbor comparison. Defaults to
+            ``5``.
+        comment: QA/QC comment recorded in ``{var_name}_result_comment``.
+            Defaults to ``'linear drift correction'``.
+
+    Returns:
+        Sorted copy of ``df`` with the linear ramp correction applied and
+        populated ``{var_name}_result_status`` and ``{var_name}_result_comment``
+        columns.
+
+    Raises:
+        TypeError: If ``df.index`` is not a ``pd.DatetimeIndex``.
+        KeyError: If ``value_col`` is missing from ``df``.
+        ValueError: If ``window < 1``, ``start_date > end_date``, the interval
+            contains no valid readings, or there are no valid readings before
+            ``start_date`` or after ``end_date`` to anchor the correction.
+    """
+    if not isinstance(df.index, pd.DatetimeIndex):
+        raise TypeError("Input `df` must have a pd.DatetimeIndex.")
+    if value_col not in df.columns:
+        raise KeyError(f"Column '{value_col}' not found in DataFrame.")
+    if window < 1:
+        raise ValueError("`window` must be at least 1.")
+
+    start_ts = pd.Timestamp(start_date)
+    end_ts = pd.Timestamp(end_date)
+    if start_ts > end_ts:
+        raise ValueError("`start_date` cannot be after `end_date`.")
+
+    data = df.copy().sort_index()
+    var_name = value_col.strip().lower()
+    series = pd.to_numeric(data[value_col], errors="coerce").astype(float)
+    data[value_col] = series.copy()
+
+    affected_mask = (data.index >= start_ts) & (data.index <= end_ts)
+    affected_valid = series.loc[affected_mask].dropna()
+    if affected_valid.empty:
+        raise ValueError(
+            f"No valid numeric readings found in '{value_col}' between {start_ts} and {end_ts}."
+        )
+
+    pre_valid = series.loc[data.index < start_ts].dropna()
+    post_valid = series.loc[data.index > end_ts].dropna()
+    if pre_valid.empty or post_valid.empty:
+        raise ValueError(
+            "Cannot compute linear drift correction: valid readings are required "
+            "both before `start_date` and after `end_date`."
+        )
+
+    pre_baseline = float(np.median(pre_valid.iloc[-window:]))
+    post_baseline = float(np.median(post_valid.iloc[:window]))
+
+    offset_start = float(affected_valid.iloc[0]) - pre_baseline
+    offset_end = float(affected_valid.iloc[-1]) - post_baseline
+
+    n_points = int(affected_mask.sum())
+    correction = np.linspace(offset_start, offset_end, n_points)
+    data.loc[affected_mask, value_col] -= correction
+
+    logger.info(
+        "Applied linear drift correction to '%s' from %s to %s "
+        "(offset_start=%+.4f, offset_end=%+.4f, window=%d).",
+        value_col,
+        start_ts,
+        end_ts,
+        offset_start,
+        offset_end,
+        window,
+    )
+
+    return _apply_qc_flag(
+        data,
+        mask=affected_mask,
+        var_name=var_name,
+        status="Accepted with Flags",
+        comment=comment,
+        value_col=value_col,
     )
 
 def flag_readings_around_manual(
@@ -1831,9 +2036,9 @@ def flag_readings_around_manual(
     data = df.copy().sort_index()
     var_name = value_col.strip().lower()
     flag_comment = comment or (
-        "manual visit disturbance (notes match)"
+        "near manual visit (notes match)"
         if phrases is not None
-        else "manual visit disturbance"
+        else "near manual visit"
     )
     visit_mask = pd.Series(False, index=data.index)
     post_deploy_mask = pd.Series(False, index=data.index)
@@ -1945,117 +2150,6 @@ def flag_readings_around_manual(
         var_name=var_name,
         status="Rejected",
         comment="after last manual visit",
-    )
-
-def correct_linear_drift(
-    df: pd.DataFrame,
-    value_col: str,
-    start_date: Union[str, pd.Timestamp],
-    end_date: Union[str, pd.Timestamp],
-    window: int = 5,
-    inplace_col: bool = True,
-    comment: str = "linear drift correction",
-) -> pd.DataFrame:
-    """Apply a linear ramp correction across a user-specified date range.
-
-    Calculates the step offset between the start of ``[start_date, end_date]``
-    and the immediately preceding baseline (median of up to ``window`` valid
-    readings before ``start_date``), and between the end of the interval and the
-    immediately following baseline (median of up to ``window`` valid readings
-    after ``end_date``). Subtracts ``np.linspace(offset_start, offset_end, n)``
-    across the inclusive interval so internal fluctuations are preserved, and
-    flags the corrected rows as ``'Accepted with Flags'``.
-
-    Args:
-        df: Input time-series DataFrame indexed by a ``pd.DatetimeIndex``.
-        value_col: Column name containing the sensor measurement.
-        start_date: Start timestamp/date of the affected section (inclusive).
-        end_date: End timestamp/date of the affected section (inclusive).
-        window: Number of non-null readings immediately before ``start_date``
-            and after ``end_date`` used to compute the surrounding baselines.
-            Use ``window=1`` for exact single-neighbor comparison. Defaults to
-            ``5``.
-        inplace_col: If ``True``, overwrites ``value_col`` in the returned copy
-            with the corrected series. If ``False``, leaves ``value_col`` intact
-            and writes corrected values to ``{var_name}_drift_corrected``.
-            Defaults to ``True``.
-        comment: QA/QC comment recorded in ``{var_name}_result_comment``.
-            Defaults to ``'linear drift correction'``.
-
-    Returns:
-        Sorted copy of ``df`` with the linear ramp correction applied and
-        populated ``{var_name}_result_status`` and ``{var_name}_result_comment``
-        columns.
-
-    Raises:
-        TypeError: If ``df.index`` is not a ``pd.DatetimeIndex``.
-        KeyError: If ``value_col`` is missing from ``df``.
-        ValueError: If ``window < 1``, ``start_date > end_date``, the interval
-            contains no valid readings, or there are no valid readings before
-            ``start_date`` or after ``end_date`` to anchor the correction.
-    """
-    if not isinstance(df.index, pd.DatetimeIndex):
-        raise TypeError("Input `df` must have a pd.DatetimeIndex.")
-    if value_col not in df.columns:
-        raise KeyError(f"Column '{value_col}' not found in DataFrame.")
-    if window < 1:
-        raise ValueError("`window` must be at least 1.")
-
-    start_ts = pd.Timestamp(start_date)
-    end_ts = pd.Timestamp(end_date)
-    if start_ts > end_ts:
-        raise ValueError("`start_date` cannot be after `end_date`.")
-
-    data = df.copy().sort_index()
-    var_name = value_col.strip().lower()
-    series = pd.to_numeric(data[value_col], errors="coerce").astype(float)
-
-    target_col = value_col if inplace_col else f"{var_name}_drift_corrected"
-    data[target_col] = series.copy()
-
-    affected_mask = (data.index >= start_ts) & (data.index <= end_ts)
-    affected_valid = series.loc[affected_mask].dropna()
-    if affected_valid.empty:
-        raise ValueError(
-            f"No valid numeric readings found in '{value_col}' between {start_ts} and {end_ts}."
-        )
-
-    pre_valid = series.loc[data.index < start_ts].dropna()
-    post_valid = series.loc[data.index > end_ts].dropna()
-    if pre_valid.empty or post_valid.empty:
-        raise ValueError(
-            "Cannot compute linear drift correction: valid readings are required "
-            "both before `start_date` and after `end_date`."
-        )
-
-    pre_baseline = float(np.median(pre_valid.iloc[-window:]))
-    post_baseline = float(np.median(post_valid.iloc[:window]))
-
-    offset_start = float(affected_valid.iloc[0]) - pre_baseline
-    offset_end = float(affected_valid.iloc[-1]) - post_baseline
-
-    n_points = int(affected_mask.sum())
-    correction = np.linspace(offset_start, offset_end, n_points)
-    data.loc[affected_mask, target_col] -= correction
-
-    logger.info(
-        "Applied linear drift correction to '%s' from %s to %s "
-        "(offset_start=%+.4f, offset_end=%+.4f, window=%d).",
-        value_col,
-        start_ts,
-        end_ts,
-        offset_start,
-        offset_end,
-        window,
-    )
-
-    return _apply_qc_flag(
-        data,
-        mask=affected_mask,
-        var_name=var_name,
-        status="Accepted with Flags",
-        comment=comment,
-        value_col=value_col,
     )
 
 def correct_step_offset(
@@ -2174,7 +2268,7 @@ def correct_step_offset(
         value_col=value_col,
     )
 
-def flag_manual_removal(
+def reject_selected_dates(
     df: pd.DataFrame,
     dates: DateSelection,
     value_col: str = "Level",
@@ -2184,7 +2278,7 @@ def flag_manual_removal(
 ) -> pd.DataFrame:
     """
     Flag specific timestamps and/or inclusive `(start, end)` date ranges as
-    `"Rejected"` (default) with an audit comment of `"manual removal"`.
+    `"Rejected"` (default) with an audit comment of `"reject selected dates"`.
     """
     if not isinstance(df.index, pd.DatetimeIndex):
         raise TypeError("Input `df` must have a pd.DatetimeIndex.")
@@ -2311,6 +2405,7 @@ def flag_recovery_tails(
         )
 
     recovery_mask = pd.Series(False, index=data.index)
+    summary_lines: list[str] = []
 
     for visit_ts in visits:
         visit_rej_slice = data.loc[visit_ts - pre_td : visit_ts + post_rej_td]
@@ -2336,16 +2431,11 @@ def flag_recovery_tails(
 
         if settled_candidates.empty:
             settled_ts = rec_end_limit
-            logger.warning(
-                "Post-visit '%s' after %s did not flatten within %.1f h (rate_threshold=%.2f/hr).",
-                value_col,
-                visit_ts,
-                max_recovery_hours,
-                rate_threshold,
-            )
+            reason = f"did not flatten within {max_recovery_hours:.1f}h"
         else:
             first_flat_end = settled_candidates.index[0]
             settled_ts = max(rec_start, first_flat_end - stable_td)
+            reason = "settled"
 
             if max_baseline_dev_pct is not None:
                 base_vals = source_series.loc[settled_ts : settled_ts + baseline_td].dropna()
@@ -2355,12 +2445,32 @@ def flag_recovery_tails(
                         tail_vals = source_series.loc[rec_start:rec_end_limit]
                         pct_dev = ((tail_vals - baseline_med).abs() / baseline_med) * 100.0
                         out_of_band = pct_dev[pct_dev > max_baseline_dev_pct]
-                        if not out_of_band.empty:
-                            settled_ts = max(settled_ts, out_of_band.index.max())
+                        if not out_of_band.empty and out_of_band.index.max() > settled_ts:
+                            settled_ts = out_of_band.index.max()
+                            reason = f"extended (>{max_baseline_dev_pct:.1f}% baseline dev)"
 
         tail_idx = data.loc[rec_start:settled_ts].index
         valid_tail_idx = tail_idx[data.loc[tail_idx, status_col] != "Rejected"]
+        if len(valid_tail_idx) == 0:
+            continue
+
         recovery_mask.loc[valid_tail_idx] = True
+        duration_hr = (settled_ts - rec_start).total_seconds() / 3600.0
+        summary_lines.append(
+            f"  - visit {visit_ts:%Y-%m-%d %H:%M}: "
+            f"{rec_start:%Y-%m-%d %H:%M} to {settled_ts:%Y-%m-%d %H:%M} "
+            f"({duration_hr:.1f}h, {len(valid_tail_idx)} rows; {reason})"
+        )
+
+    if summary_lines:
+        logger.warning(
+            "Flagged %d post-visit recovery tail(s) (%d rows) in '%s'.",
+            len(summary_lines),
+            int(recovery_mask.sum()),
+            value_col
+        )
+    else:
+        logger.info("No post-visit recovery tails flagged in '%s'.", value_col)
 
     return _apply_qc_flag(
         data,
